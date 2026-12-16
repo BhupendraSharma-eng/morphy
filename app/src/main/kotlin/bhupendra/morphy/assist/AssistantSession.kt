@@ -117,7 +117,7 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
         // Over Morphy's own home the home *is* the assistant: start listening there instead of stacking a panel.
-        if (AssistBridge.homeInFront) AssistBridge.listenOnHome?.let { listen -> listen(); hide(); return }
+        if (!graph.live.active && AssistBridge.homeInFront) AssistBridge.listenOnHome?.let { listen -> listen(); hide(); return }
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).also { s ->
             s.launch { graph.runtime.busy.collect { busy = it } }
@@ -140,7 +140,8 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
     }
 
     override fun onHide() {
-        voice.stop(); listening = false
+        voice.stop(); listening = false; voiceLevel = 0f
+        AssistBridge.lastScreen = null
         screenApp = null; screenText = null   // the next summon brings its own screen
         AssistBridge.hidePanel = null
         scope?.cancel(); scope = null
@@ -149,6 +150,8 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
     }
 
     override fun onDestroy() {
+        voice.stop()
+        scope?.cancel()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         viewModelStore.clear()
         super.onDestroy()
@@ -210,13 +213,18 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
     fun toggleMic() = if (listening) voice.finish() else startListening()
 
     private fun startListening() {
-        if (!voice.available) return
+        if (graph.live.active || !voice.available) return
         listening = true
         voice.start(object : Voice.Listener {
             override fun onPartial(text: String) { input = text }
             override fun onLevel(level: Float) { voiceLevel = level }
             override fun onFinal(text: String) { listening = false; voiceLevel = 0f; if (text.isNotBlank()) submit(text) }
-            override fun onError(message: String) { listening = false; voiceLevel = 0f; if (input.isNotBlank()) submit(input) }
+            override fun onError(message: String) {
+                listening = false
+                voiceLevel = 0f
+                val notice = if (input.isNotBlank()) "Voice input stopped. Review your draft before sending." else message
+                if (notice.isNotBlank()) graph.canvas.add(CanvasItem.Notice(notice, error = false))
+            }
         })
     }
 

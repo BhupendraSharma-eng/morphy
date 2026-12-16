@@ -410,6 +410,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     // ---- Voice ---------------------------------------------------------------------------------------
 
     fun startListening(hasMicPermission: Boolean) {
+        if (graph.live.active) return
         graph.speech.stop()   // barge-in: talking over Morphy stops it
         if (!hasMicPermission) { send(UiEvent.NeedMicPermission); return }
         if (!voice.available) { canvas += CanvasItem.Notice("No speech recognizer on this phone.", error = true); return }
@@ -425,7 +426,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             }
             override fun onError(message: String) {
                 voiceLevel = 0f; mood = AgentMood.Idle
-                if (input.isNotBlank()) { voiceTurn = true; submit(input) }
+                if (input.isNotBlank()) canvas += CanvasItem.Notice("Voice input stopped. Review your draft before sending.", error = false)
                 else if (message.isNotBlank()) canvas += CanvasItem.Notice(message, error = false)
             }
         })

@@ -19,28 +19,42 @@ class Voice(private val context: Context) {
 
     private var recognizer: SpeechRecognizer? = null
 
-    val available: Boolean get() = SpeechRecognizer.isRecognitionAvailable(context)
+    val available: Boolean get() = systemRecognizer(context) != null
 
     fun start(listener: Listener) {
         stop()
+        val audio = context.getSystemService(android.media.AudioManager::class.java)
+        if (audio?.mode != android.media.AudioManager.MODE_NORMAL) {
+            listener.onError("Voice input is busy. Type your request instead.")
+            return
+        }
         // Always talk to the real system recognizer — never to Morphy's own proxy (which would loop).
-        val r = systemRecognizer(context)?.let { SpeechRecognizer.createSpeechRecognizer(context, it) }
-            ?: SpeechRecognizer.createSpeechRecognizer(context)
+        val target = systemRecognizer(context)
+            ?: return listener.onError("Voice input unavailable. Type your request instead.")
+        val r = runCatching { SpeechRecognizer.createSpeechRecognizer(context, target) }
+            .getOrElse { return listener.onError("Voice input could not start.") }
         recognizer = r
-        r.setRecognitionListener(object : RecognitionListener {
+        val callbacks = object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
-            override fun onRmsChanged(rmsdB: Float) = listener.onLevel(((rmsdB + 2f) / 12f).coerceIn(0f, 1f))
+            override fun onRmsChanged(rmsdB: Float) {
+                if (recognizer === r) listener.onLevel(((rmsdB + 2f) / 12f).coerceIn(0f, 1f))
+            }
             override fun onBufferReceived(buffer: ByteArray?) = Unit
-            override fun onEndOfSpeech() = listener.onLevel(0f)
+            override fun onEndOfSpeech() { if (recognizer === r) listener.onLevel(0f) }
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
             override fun onPartialResults(partialResults: Bundle?) {
+                if (recognizer !== r) return
                 partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let(listener::onPartial)
             }
             override fun onResults(results: Bundle?) {
+                if (recognizer !== r) return
+                stop()
                 listener.onFinal(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty())
             }
             override fun onError(error: Int) {
+                if (recognizer !== r) return
+                stop()
                 listener.onError(when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "I didn't catch that"
                     SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Voice needs a connection"
@@ -50,12 +64,18 @@ class Voice(private val context: Context) {
                     else -> "Voice error ($error)"
                 })
             }
-        })
-        r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        }
+        val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-        })
+        }
+        try {
+            r.setRecognitionListener(callbacks)
+            r.startListening(request)
+        } catch (_: RuntimeException) {
+            callbacks.onError(SpeechRecognizer.ERROR_CLIENT)
+        }
     }
 
     fun finish() { recognizer?.stopListening() }
@@ -72,7 +92,8 @@ class Voice(private val context: Context) {
     }
 
     fun stop() {
-        recognizer?.destroy()
+        val previous = recognizer
         recognizer = null
+        runCatching { previous?.destroy() }
     }
 }
