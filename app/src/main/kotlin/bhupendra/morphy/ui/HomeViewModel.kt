@@ -232,6 +232,10 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         if (ACTIVITY_PHRASE.matches(text)) { send(UiEvent.OpenActivity); return }
         if (EasterEgg.matches(text)) { makersMark(); return }
 
+        // Demo catalog lookups are on-phone and do not need a provider, a network, or a model.
+        val speak = if (spoken) { said: String -> speakIfVoice(said) } else null
+        if (graph.runtime.offerDemo(text, speak) { graph.conversations.beforeAsk() }) return
+
         graph.local.match(text)?.let { m ->
             viewModelScope.launch {
                 val out = m.tool.run(m.args)
@@ -501,4 +505,4 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
 /** What works with no model and no network (LocalIntents + search), for the "can't do that" notices. */
 private const val OFFLINE_SKILLS = "open apps, search contacts and settings, call people (\"call mom\"), set alarms and timers, " +
-    "play or skip music, and flip the torch"
+    "play or skip music, flip the torch, and check a demo return deadline"

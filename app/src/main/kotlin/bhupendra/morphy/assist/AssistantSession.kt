@@ -2,11 +2,9 @@ package bhupendra.morphy.assist
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
-import android.Manifest
 import android.app.assist.AssistStructure
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
@@ -116,8 +114,8 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        // Over Morphy's own home the home *is* the assistant: start listening there instead of stacking a panel.
-        if (!graph.live.active && AssistBridge.homeInFront) AssistBridge.listenOnHome?.let { listen -> listen(); hide(); return }
+        scope?.cancel()
+        releaseDictation()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).also { s ->
             s.launch { graph.runtime.busy.collect { busy = it } }
@@ -135,12 +133,14 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
             screenText = "App: ${snap.app}\n" + snap.tree.lines().joinToString("\n") { it.substringAfter("] ").trim() }.take(4000)
         }
         AssistBridge.lastScreen = null
-        // Voice-first, like an assistant should be.
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startListening()
+    }
+
+    fun releaseDictation() {
+        voice.stop(); listening = false; voiceLevel = 0f
     }
 
     override fun onHide() {
-        voice.stop(); listening = false; voiceLevel = 0f
+        releaseDictation()
         AssistBridge.lastScreen = null
         screenApp = null; screenText = null   // the next summon brings its own screen
         AssistBridge.hidePanel = null
@@ -185,11 +185,14 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
 
     // ---- Intents ---------------------------------------------------------------------------------------
 
-    fun submit(raw: String = input) {
+    fun submit(raw: String = input, spoken: Boolean = false) {
         val text = raw.trim()
         if (text.isEmpty()) return
         input = ""
         voice.stop(); listening = false
+
+        val speak = if (spoken && graph.settings.state.value.speakReplies) ({ said: String -> graph.speech.speak(said) }) else null
+        if (graph.runtime.offerDemo(text, speak) { graph.conversations.beforeAsk() }) return
 
         graph.local.match(text)?.let { m ->
             scope?.launch {
@@ -200,7 +203,10 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
             return
         }
         val provider = graph.settings.state.value.provider() ?: run {
-            graph.canvas.add(CanvasItem.Notice("Connect an AI in Morphy's settings first.", error = true, action = "Settings" to Action.OpenSettings))
+            graph.canvas.add(CanvasItem.Notice(
+                "Connect an AI in Morphy's settings first. A demo return deadline still works on this phone.",
+                error = true, action = "Settings" to Action.OpenSettings,
+            ))
             return
         }
         val screen = screenText
@@ -218,7 +224,7 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
         voice.start(object : Voice.Listener {
             override fun onPartial(text: String) { input = text }
             override fun onLevel(level: Float) { voiceLevel = level }
-            override fun onFinal(text: String) { listening = false; voiceLevel = 0f; if (text.isNotBlank()) submit(text) }
+            override fun onFinal(text: String) { listening = false; voiceLevel = 0f; if (text.isNotBlank()) submit(text, spoken = true) }
             override fun onError(message: String) {
                 listening = false
                 voiceLevel = 0f
@@ -238,7 +244,10 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
                 if (pi == null || !PendingIntents.sendFromForeground(context, pi)) graph.catalog.resolve(action.app)?.let(graph.catalog::launch)
                 hide()
             }
-            is Action.RunTool -> scope?.launch {
+            is Action.RunTool -> if (action.name == bhupendra.morphy.core.scoutdrop.SCOUT_DROP_TOOL) {
+                AssistBridge.deferShare(action)
+                openMorphy()
+            } else scope?.launch {
                 val tool = graph.registry[action.name] ?: return@launch
                 val args = runCatching { Json.parseToJsonElement(action.argsJson) as JsonObject }.getOrDefault(JsonObject(emptyMap()))
                 val out = bhupendra.morphy.operator.runTappedTool(tool, args, action)
@@ -252,6 +261,11 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
             // Permissions, settings and Morphy's own pages live in the home app.
             else -> openMorphy()
         }
+    }
+
+    fun openVoiceSettings() {
+        start(Intent(context, MainActivity::class.java).setAction(MainActivity.ACTION_VOICE_SETTINGS))
+        hide()
     }
 
     fun openMorphy() {

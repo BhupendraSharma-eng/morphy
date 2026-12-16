@@ -19,7 +19,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import bhupendra.morphy.data.Onboarding
 import bhupendra.morphy.device.DeviceTools
-import bhupendra.morphy.assist.AssistBridge
 import bhupendra.morphy.ui.ActivitySheet
 import bhupendra.morphy.ui.Demo
 import bhupendra.morphy.ui.AppMenuSheet
@@ -35,7 +34,12 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private val vm: HomeViewModel by viewModels()
-    private var showSettings by mutableStateOf(false)
+    companion object { const val ACTION_VOICE_SETTINGS = "bhupendra.morphy.action.VOICE_SETTINGS" }
+    private enum class Sheet { Closed, Settings, Voice }
+    private var sheet by mutableStateOf(Sheet.Closed)
+    private var showSettings: Boolean
+        get() = sheet != Sheet.Closed
+        set(value) { sheet = if (value) Sheet.Settings else Sheet.Closed }
     private var showActivity by mutableStateOf(false)
 
     private val askPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -85,6 +89,7 @@ class MainActivity : ComponentActivity() {
                 )
                 if (showSettings) SettingsSheet(
                     vm,
+                    openVoice = sheet == Sheet.Voice,
                     onDismiss = { showSettings = false },
                     onGrantNotifications = ::openNotificationAccess,
                     onRequestPermission = { askPermission.launch(it) },
@@ -97,7 +102,7 @@ class MainActivity : ComponentActivity() {
                     when (Demo.sheet) {
                         "activity" -> { showSettings = false; showActivity = true }
                         "settings" -> { showActivity = false; showSettings = true }
-                        null -> { showActivity = false; showSettings = false }
+                        null -> if (sheet != Sheet.Voice) { showActivity = false; showSettings = false }
                     }
                 }
               }
@@ -180,11 +185,6 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    override fun onPause() {
-        AssistBridge.homeInFront = false
-        super.onPause()
-    }
-
     override fun onDestroy() {
         runCatching { android.app.WallpaperManager.getInstance(this).removeOnColorsChangedListener(wallpaperListener) }
         super.onDestroy()
@@ -192,11 +192,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        AssistBridge.homeInFront = true
-        AssistBridge.listenOnHome = {
-            vm.drawer.close()
-            vm.startListening(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
-        }
+        bhupendra.morphy.assist.AssistBridge.takeShare()?.let { vm.perform(it) }
         vm.refreshHabits()   // also redraws the glance
         vm.graph.media.start()   // live media sessions (needs notification access)
         vm.graph.catalog.refresh()
@@ -209,6 +205,12 @@ class MainActivity : ComponentActivity() {
 
     /** Opened from a "finished / needs your answer" notification: go straight into that conversation. */
     private fun handleResume(intent: Intent?) {
+        if (intent?.action == ACTION_VOICE_SETTINGS) {
+            intent.action = null
+            showActivity = false
+            sheet = Sheet.Voice
+            return
+        }
         if (intent?.getStringExtra(bhupendra.morphy.agent.TaskNotifier.EXTRA_PAGE) == bhupendra.morphy.agent.TaskNotifier.PAGE_SPACES) {
             intent.removeExtra(bhupendra.morphy.agent.TaskNotifier.EXTRA_PAGE)
             vm.showSpaces()

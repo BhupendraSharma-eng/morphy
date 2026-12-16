@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import bhupendra.morphy.MainActivity
 import bhupendra.morphy.R
+import bhupendra.morphy.core.catalog.LOOKUP_PROGRESS
 
 /**
  * Tells you about conversations that kept working after you left them: when one finishes, or when it needs your
@@ -29,6 +30,43 @@ class TaskNotifier(private val context: Context) {
         post(conversationId, "$title needs your answer", "Tap to pick up where it's waiting.")
 
     fun clear(conversationId: String) = nm.cancel(TAG, conversationId.hashCode())
+
+    /** Quiet ongoing note for an offline catalog read. Stop cancels it even if the conversation isn't in front. */
+    fun showReturnLookup(itemName: String, id: String) {
+        nm.createNotificationChannel(NotificationChannel(CHANNEL_CATALOG, "Catalog lookup", NotificationManager.IMPORTANCE_LOW).apply {
+            description = "While Morphy checks a demo return deadline on this phone"
+            setSound(null, null)
+            enableVibration(false)
+        })
+        val open = PendingIntent.getActivity(
+            context, 0,
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stop = PendingIntent.getBroadcast(
+            context, 1,
+            Intent(ACTION_CATALOG_STOP).setIdentifier(id).setPackage(context.packageName),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val summary = "$LOOKUP_PROGRESS\n$itemName\nMorphy display fixture. Nothing on your phone changes."
+        runCatching {
+            nm.notify(TAG_CATALOG, 1, Notification.Builder(context, CHANNEL_CATALOG)
+                .setSmallIcon(R.drawable.ic_launcher_monochrome)
+                .setContentTitle("Morphy")
+                .setContentText(LOOKUP_PROGRESS)
+                .setStyle(Notification.BigTextStyle().bigText(summary))
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setUsesChronometer(true)
+                .setWhen(System.currentTimeMillis())
+                .setCategory(Notification.CATEGORY_PROGRESS)
+                .setContentIntent(open)
+                .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "Stop", stop).build())
+                .build())
+        }
+    }
+
+    fun clearReturnLookup() = nm.cancel(TAG_CATALOG, 1)
 
     /** The evening nudge about the Later shelf: silent, low importance, one at a time. Opens Spaces. */
     fun laterReminder(count: Int) {
@@ -94,5 +132,8 @@ class TaskNotifier(private val context: Context) {
         const val EXTRA_RESUME = "morphy.resume"
         const val EXTRA_PAGE = "morphy.page"
         const val PAGE_SPACES = "spaces"
+        const val CHANNEL_CATALOG = "morphy_catalog"
+        const val TAG_CATALOG = "catalog"
+        const val ACTION_CATALOG_STOP = "bhupendra.morphy.action.CATALOG_STOP"
     }
 }

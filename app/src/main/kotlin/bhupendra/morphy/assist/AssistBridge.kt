@@ -8,7 +8,16 @@ object AssistBridge {
     @Volatile var hidePanel: (() -> Unit)? = null
     /** The app screen captured just before the panel appeared (fallback when no AssistStructure is provided). */
     @Volatile var lastScreen: bhupendra.morphy.core.operator.ScreenSnapshot? = null
-    /** Morphy's home is on screen: summoning the assistant there means "listen", not "open a second panel". */
-    @Volatile var homeInFront = false
-    @Volatile var listenOnHome: (() -> Unit)? = null
+
+    // Only a local button tap can create a handoff. Never accept a tool or file from launch extras.
+    private var share: Pair<Long, bhupendra.morphy.core.surface.Action.RunTool>? = null
+    fun deferShare(action: bhupendra.morphy.core.surface.Action.RunTool) {
+        require(action.name == bhupendra.morphy.core.scoutdrop.SCOUT_DROP_TOOL)
+        share = android.os.SystemClock.elapsedRealtime() to action
+    }
+    fun takeShare(): bhupendra.morphy.core.surface.Action.RunTool? {
+        val pending = share ?: return null
+        share = null
+        return pending.second.takeIf { android.os.SystemClock.elapsedRealtime() - pending.first < 5000 }
+    }
 }

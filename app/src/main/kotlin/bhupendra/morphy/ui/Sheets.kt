@@ -55,12 +55,13 @@ fun SettingsSheet(
     onRequestPermission: (String) -> Unit,
     onMakeDefault: () -> Unit,
     onOpenActivity: () -> Unit,
+    openVoice: Boolean = false,
 ) {
     val store = vm.graph.settings
     val s by store.state.collectAsState()
     val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
-    var page by remember { mutableStateOf<SettingsPage?>(null) }
+    var page by remember(openVoice) { mutableStateOf<SettingsPage?>(if (openVoice) SettingsPage.Voice else null) }
     androidx.activity.compose.BackHandler(enabled = page != null) { page = null }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {

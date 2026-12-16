@@ -2,16 +2,9 @@ package bhupendra.morphy.assist
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -36,17 +29,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -58,23 +44,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import bhupendra.morphy.agent.Busy
+import bhupendra.morphy.assistantvoice.AssistantVoiceBar
 import bhupendra.morphy.core.surface.Action
 import bhupendra.morphy.data.CanvasItem
-import bhupendra.morphy.ui.AgentMood
-import bhupendra.morphy.ui.AgentOrb
 import bhupendra.morphy.ui.SurfaceCard
 import bhupendra.morphy.ui.copyOnLongPress
 import bhupendra.morphy.ui.richText
@@ -86,7 +65,6 @@ import bhupendra.morphy.ui.richText
 @Composable
 fun AssistantPanel(s: AssistantSession) {
     val scheme = MaterialTheme.colorScheme
-    val haptics = LocalHapticFeedback.current
     val maxH = (LocalConfiguration.current.screenHeightDp * 0.72f).dp
     var entered by remember { mutableStateOf(false) }
     LaunchedEffect(s.shownAt) { entered = false; entered = true }
@@ -99,16 +77,6 @@ fun AssistantPanel(s: AssistantSession) {
     val list = rememberLazyListState()
     LaunchedEffect(items.size, (items.lastOrNull() as? CanvasItem.Reply)?.text?.length) {
         if (items.isNotEmpty()) list.animateScrollToItem(items.lastIndex)
-    }
-
-    val mood = when {
-        s.listening -> AgentMood.Listening
-        else -> when (val b = s.busy) {
-            Busy.Idle -> AgentMood.Idle
-            Busy.Thinking -> AgentMood.Thinking
-            is Busy.Acting -> AgentMood.Acting(b.label)
-            Busy.Speaking -> AgentMood.Speaking
-        }
     }
 
     Box(
@@ -197,54 +165,8 @@ fun AssistantPanel(s: AssistantSession) {
                         }
                     }
 
-                    // Live status.
-                    AnimatedVisibility(mood is AgentMood.Acting || mood == AgentMood.Listening,
-                        enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                        Text(
-                            when (mood) { is AgentMood.Acting -> mood.label + "…"; AgentMood.Listening -> "Listening…"; else -> "" },
-                            style = MaterialTheme.typography.labelLargeEmphasized, color = scheme.primary,
-                            modifier = Modifier.padding(start = 8.dp, top = 6.dp),
-                        )
-                    }
-
-                    // Input row: orb = mic.
-                    Surface(shape = CircleShape, color = scheme.surfaceContainerHighest, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                        Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier.size(46.dp).clickable(remember { MutableInteractionSource() }, indication = null) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.Confirm); s.toggleMic()
-                                },
-                                contentAlignment = Alignment.Center,
-                            ) { AgentOrb(mood, s.voiceLevel, size = 40.dp) }
-                            Spacer(Modifier.size(8.dp))
-                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                                if (s.input.isEmpty()) Text(
-                                    if (s.listening) "Go ahead…" else if (s.hasScreen) "Ask about this screen, or anything" else "Ask or do anything",
-                                    style = MaterialTheme.typography.bodyLarge, color = scheme.onSurfaceVariant,
-                                )
-                                BasicTextField(
-                                    value = s.input, onValueChange = { s.input = it }, singleLine = true,
-                                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
-                                    cursorBrush = SolidColor(scheme.primary),
-                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                    keyboardActions = KeyboardActions(onSend = { s.submit() }),
-                                    modifier = Modifier.fillMaxWidth().onFocusChanged { fieldFocused = it.isFocused },
-                                )
-                            }
-                            val working = mood is AgentMood.Thinking || mood is AgentMood.Acting || mood == AgentMood.Speaking
-                            AnimatedContent(
-                                targetState = when { working -> 2; s.input.isNotBlank() -> 1; else -> 0 },
-                                transitionSpec = { (scaleIn() + fadeIn()) togetherWith (scaleOut() + fadeOut()) }, label = "send",
-                            ) { st ->
-                                when (st) {
-                                    2 -> FilledTonalIconButton(onClick = { s.stop() }, shapes = IconButtonDefaults.shapes()) { Icon(Icons.Rounded.Stop, "Stop") }
-                                    1 -> FilledIconButton(onClick = { haptics.performHapticFeedback(HapticFeedbackType.Confirm); s.submit() },
-                                        shapes = IconButtonDefaults.shapes()) { Icon(Icons.Rounded.ArrowUpward, "Send") }
-                                    else -> Spacer(Modifier.size(0.dp))
-                                }
-                            }
-                        }
-                    }
+                    // Voice row reads the mic level itself, so ticks don't rebuild the transcript above.
+                    AssistantVoiceBar(s, onFieldFocus = { fieldFocused = it })
                 }
             }
         }

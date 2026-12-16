@@ -3,6 +3,16 @@ package bhupendra.morphy.agent
 import bhupendra.morphy.core.agent.Agent
 import bhupendra.morphy.core.agent.AgentEvent
 import bhupendra.morphy.core.agent.PriorityLane
+import bhupendra.morphy.core.catalog.CONSENT_DECLINED
+import bhupendra.morphy.core.catalog.CatalogCodes
+import bhupendra.morphy.core.catalog.CatalogReading
+import bhupendra.morphy.core.catalog.DemoDecision
+import bhupendra.morphy.core.catalog.DemoItem
+import bhupendra.morphy.core.catalog.LOOKUP_PROGRESS
+import bhupendra.morphy.core.catalog.STOPPED_BEFORE_READ
+import bhupendra.morphy.core.catalog.decideDemo
+import bhupendra.morphy.core.catalog.presentCatalog
+import bhupendra.morphy.core.catalog.stoppedCatalog
 import bhupendra.morphy.core.llm.LlmProvider
 import bhupendra.morphy.core.llm.complete
 import bhupendra.morphy.core.surface.Action
@@ -19,6 +29,7 @@ import bhupendra.morphy.core.surface.Tone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -98,6 +109,24 @@ class AgentRuntime(
     var onBackgroundFinished: (suspend (Session) -> Unit)? = null
     /** A background session is waiting for the user's answer. */
     var onBackgroundNeedsYou: ((Session) -> Unit)? = null
+
+    /**
+     * Offline demo catalog. Dates come only from this call. The default is an honest miss until MorphyApp wires
+     * [bhupendra.morphy.pilot.CatalogClient].
+     */
+    var demoLookup: suspend (String) -> CatalogReading = { CatalogReading(CatalogCodes.UNAVAILABLE, "", "") }
+    /** Redacted access record: sku, consent, outcome token, duration. Never a return date. */
+    var onDemoAudit: (sku: String, consent: String, outcome: String, durationMs: Long) -> Unit = { _, _, _, _ -> }
+    /** Item name while the host call is in flight, or null when it isn't. */
+    var onDemoWorking: (String?, String) -> Unit = { _, _ -> }
+    private var catalogRead: Pair<String, Job>? = null
+
+    fun stopCatalog(id: String?) {
+        catalogRead?.takeIf { it.first == id }?.second?.cancel()
+    }
+
+    private var pendingDemo: List<DemoItem>? = null
+    private var demoEpoch = 0
 
     private fun busyFor(s: Session, b: Busy) { if (s === foreground) _busy.value = b }
 
@@ -250,12 +279,143 @@ class AgentRuntime(
         background(priority, origin) { p -> kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { p.complete(system, user, maxTokens) } }
     }.onFailure { if (it is CancellationException) throw it }.getOrNull()
 
+    /**
+     * Explicit demo catalog lookup, before any provider check. True when this utterance is handled here — the caller
+     * must not ask a model. A follow-up to the one clarification is included; an unrelated sentence returns false
+     * and drops that pending choice.
+     */
+    fun offerDemo(text: String, speak: ((String) -> Unit)?, beforeAsk: suspend () -> Unit): Boolean {
+        val remembered = pendingDemo
+        val turn = decideDemo(text, remembered)
+        if (turn.decision is DemoDecision.Ignore) {
+            pendingDemo = turn.pending
+            return false
+        }
+        val epoch = ++demoEpoch
+        scope.launch(Dispatchers.Main.immediate) {
+            beforeAsk()
+            if (epoch != demoEpoch) return@launch
+            runDemo(text, remembered, speak)
+        }
+        return true
+    }
+
+    private fun runDemo(text: String, remembered: List<DemoItem>?, speak: ((String) -> Unit)?) {
+        val turn = decideDemo(text, remembered)
+        pendingDemo = turn.pending
+        val session = foreground
+        when (val decision = turn.decision) {
+            is DemoDecision.Ignore -> return
+            is DemoDecision.Clarify -> {
+                releaseTurn(session)
+                add(session, CanvasItem.UserEcho(text))
+                add(session, CanvasItem.Card(clarifySurface(decision.question, decision.options)))
+            }
+            is DemoDecision.Miss -> {
+                releaseTurn(session)
+                add(session, CanvasItem.UserEcho(text))
+                add(session, CanvasItem.Notice(decision.message, error = false))
+            }
+            is DemoDecision.GiveUp -> {
+                releaseTurn(session)
+                add(session, CanvasItem.UserEcho(text))
+                add(session, CanvasItem.Notice(decision.message, error = false))
+            }
+            is DemoDecision.Ready -> {
+                releaseTurn(session)
+                add(session, CanvasItem.UserEcho(text))
+                startCatalogLookup(session, decision.item, speak)
+            }
+        }
+    }
+
+    private fun releaseTurn(session: Session) {
+        session.turn?.cancel()
+        session.turn = null
+    }
+
+    private fun startCatalogLookup(session: Session, item: DemoItem, speak: ((String) -> Unit)?) {
+        session.turn = scope.launch(Dispatchers.Main.immediate + OriginElement(Origin.User) + SessionElement(session)) {
+            session.turn = coroutineContext[Job]
+            val job = session.turn
+            var reading = false
+            var progressId: String? = null
+            var started = 0L
+            try {
+                val allowed = prompt(consentSurface(item))
+                if (allowed == null) {
+                    add(session, CanvasItem.Notice(CONSENT_DECLINED, error = false))
+                    onDemoAudit(item.sku, "cancel", "declined", 0)
+                    return@launch
+                }
+                reading = true
+                busyFor(session, Busy.Acting(LOOKUP_PROGRESS))
+                val id = java.util.UUID.randomUUID().toString()
+                progressId = id
+                add(session, CanvasItem.Card(progressSurface(id, item)))
+                catalogRead = id to checkNotNull(job)
+                onDemoWorking(item.name, id)
+                started = android.os.SystemClock.elapsedRealtime()
+                val shown = try {
+                    val result = withContext(Dispatchers.IO) { demoLookup(item.sku) }
+                    ensureActive()
+                    presentCatalog(result, item.name, retrievedNow())
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    android.util.Log.w("MorphyCatalog", "lookup failed: ${failure.javaClass.simpleName}")
+                    presentCatalog(CatalogReading(CatalogCodes.UNAVAILABLE, "", ""), item.name, retrievedNow())
+                }
+                ensureActive()
+                replaceItem(session, id, CanvasItem.Card(resultSurface(id, item.sku, shown)))
+                onDemoAudit(item.sku, "allow", shown.audit, android.os.SystemClock.elapsedRealtime() - started)
+                if (!shown.title.isBlank()) speak?.invoke(shown.title)
+            } catch (cancelled: CancellationException) {
+                if (reading) {
+                    val id = progressId
+                    val shown = stoppedCatalog(item.name)
+                    val card = CanvasItem.Card(resultSurface(id ?: java.util.UUID.randomUUID().toString(), item.sku, shown))
+                    if (id == null) add(session, card) else replaceItem(session, id, card)
+                    val elapsed = if (started == 0L) 0 else android.os.SystemClock.elapsedRealtime() - started
+                    onDemoAudit(item.sku, "allow", "stopped", elapsed)
+                } else {
+                    add(session, CanvasItem.Notice(STOPPED_BEFORE_READ, error = false))
+                    onDemoAudit(item.sku, "cancel", "stopped", 0)
+                }
+                throw cancelled
+            } finally {
+                if (progressId != null && catalogRead?.first == progressId) {
+                    catalogRead = null
+                    onDemoWorking(null, progressId)
+                }
+                if (session.turn === job) {
+                    busyFor(session, Busy.Idle)
+                    val backgroundId = session.conversationId
+                    if (session !== foreground && backgroundId != null && background[backgroundId] === session) {
+                        background.remove(backgroundId)
+                        _working.value = _working.value - backgroundId
+                        scope.launch(Dispatchers.Main + NonCancellable) { onBackgroundFinished?.invoke(session) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun replaceItem(session: Session, key: String, item: CanvasItem) {
+        val index = session.items.indexOfFirst { it.key == key }
+        if (index >= 0) session.items[index] = item else add(session, item)
+    }
+
+    private fun retrievedNow(): String = java.time.ZonedDateTime.now()
+        .format(java.time.format.DateTimeFormatter.ofPattern("d MMM, h:mm a"))
+
     /** A user turn. Newest wins: starting one cancels the previous. Mutates the canvas on the main thread. */
     /**
      * [speak]: this turn was asked by voice. Its text replies go to [speak] (heard, not read); they only appear as a
      * bubble if the turn showed nothing else (no card), so the screen is never empty.
      */
     fun ask(text: String, provider: LlmProvider, screenContext: String? = null, speak: ((String) -> Unit)? = null) {
+        demoEpoch++
         val spoken = speak != null
         val s = foreground
         s.turn?.cancel()
@@ -332,12 +492,15 @@ class AgentRuntime(
 
     /** Stop what the conversation on screen is doing (the Stop button). Background sessions are unaffected. */
     fun cancel() {
+        demoEpoch++
         foreground.turn?.cancel()
         _busy.value = Busy.Idle
     }
 
     suspend fun reset() {
-        cancel()
+        foreground.turn?.cancel()
+        _busy.value = Busy.Idle
+        pendingDemo = null
         foreground.agent.reset()
     }
 }
