@@ -2,6 +2,7 @@ package bhupendra.morphy.device
 
 import android.Manifest
 import android.app.AlarmManager
+import android.app.Application
 import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -72,11 +73,13 @@ class DeviceTools(
     private val audio = context.getSystemService(AudioManager::class.java)
     @Volatile var torchOn = false
         private set
+    val scoutDrop = ScoutDropShare(context)
 
     init {
         camera.registerTorchCallback(object : CameraManager.TorchCallback() {
             override fun onTorchModeChanged(cameraId: String, enabled: Boolean) { torchOn = enabled }
         }, Handler(Looper.getMainLooper()))
+        (context.applicationContext as? Application)?.let { app -> runCatching { scoutDrop.install(app) } }
     }
 
     private fun start(intent: Intent): Boolean = try {
@@ -437,9 +440,11 @@ class DeviceTools(
         }.trim())
     }
 
+    val shareScoutDrop = scoutDrop.tool
+
     val all: List<Tool> = listOf(
         openApp, findApps, appUsage, findAppActions, runAppAction, timer, alarm, flashlight, volume, media, playMedia, status, webSearch, openUrl, navigate,
-        findContact, dial, sendSms, readSms, sms, calendar, settingsPanel, notifications, remember,
+        findContact, dial, sendSms, readSms, sms, shareScoutDrop, calendar, settingsPanel, notifications, remember,
     )
 
     // ---- Helpers -----------------------------------------------------------------------------------

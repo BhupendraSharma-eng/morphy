@@ -1,6 +1,7 @@
 package bhupendra.morphy.device
 
 import bhupendra.morphy.core.agent.Tool
+import bhupendra.morphy.core.scoutdrop.isDirectAirDropRequest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -22,6 +23,7 @@ class LocalIntents(private val catalog: AppCatalog, private val tools: DeviceToo
     private val media = Regex("^(play|pause|resume|stop|next|skip|previous|prev)(?:\\s+(?:the\\s+)?(?:music|song|track|it|this))?$", RegexOption.IGNORE_CASE)
 
     fun match(input: String): Match? {
+        if (isDirectAirDropRequest(input)) return Match(tools.shareScoutDrop, JsonObject(emptyMap()))
         val text = input.trim().trimEnd('.', '!')
         alarm.find(text)?.let { m ->
             var h = m.groupValues[1].toInt(); val min = m.groupValues[2].toIntOrNull() ?: 0
