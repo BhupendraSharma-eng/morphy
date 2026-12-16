@@ -5,8 +5,16 @@ import bhupendra.morphy.core.agent.Tool
 import bhupendra.morphy.core.agent.ToolOutcome
 import bhupendra.morphy.core.agent.ToolSpec
 import bhupendra.morphy.core.agent.schema
+import bhupendra.morphy.core.operator.Attention
 import bhupendra.morphy.core.operator.OperatorLoop
 import bhupendra.morphy.core.operator.OperatorResult
+import bhupendra.morphy.core.operator.ReasonCode
+import bhupendra.morphy.core.operator.RouteDecision
+import bhupendra.morphy.core.operator.RouteInput
+import bhupendra.morphy.core.operator.afterQuietFailure
+import bhupendra.morphy.core.operator.backendNeed
+import bhupendra.morphy.core.operator.parseAttention
+import bhupendra.morphy.core.operator.selectRoute
 import bhupendra.morphy.core.surface.Action
 import bhupendra.morphy.core.surface.Block
 import bhupendra.morphy.core.surface.ButtonSpec
@@ -23,6 +31,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 
 /**
@@ -40,22 +49,30 @@ object OperatorTrace {
     }
 }
 
-/** Lets the main agent hand a task to the operator, which drives other apps' UI step by step. */
-class OperatorTool(private val settings: SettingsStore) : Tool {
+/**
+ * Lets the main agent hand a task to the operator. Route selection runs before any accessibility
+ * lookup: a structured action or a quiet rejection never touches [OperatorService]. Visible mode
+ * runs only when attention is explicitly "visible".
+ */
+class OperatorTool(
+    private val settings: SettingsStore,
+    private val routeFacts: (String) -> RouteInput = { RouteInput() },
+) : Tool {
 
     override val spec = ToolSpec(
         name = "operate_phone",
         label = "Using your apps",
         risk = Risk.Act,
         untrustedOutput = true,   // it reads other apps' screens
-        description = "LAST RESORT. Operates the phone like a person (open apps, tap, type, scroll) — slow, and the user " +
-            "can't use their phone while it runs. Only when no direct tool, app action (find_app_actions / run_app_action) " +
-            "or deep link can do the job. If an app action got you to the right screen, this continues from there in a few " +
-            "steps. Give ONE complete instruction (who, what, which app, exact text). The user sees every step and can stop it.",
+        description = "LAST RESORT for driving an app's UI. Prefer a direct tool, app action (find_app_actions / " +
+            "run_app_action) or deep link. Set attention to visible ONLY when the user explicitly chose to watch or " +
+            "tapped Open with me, and quiet ONLY when they asked for a quiet lookup. Omit attention otherwise. A failed " +
+            "or unavailable quiet route is never continued on the physical screen. Give ONE complete instruction.",
         parameters = schema(listOf("task")) {
             string("task", "Complete instruction, e.g. 'In WhatsApp, send Maa: Reached home'")
             string("why_not_simpler", "One line: which faster routes you considered (direct tools, app actions, deep links) " +
                 "and why they can't do this")
+            string("attention", "quiet or visible. Omit unless the user explicitly chose that mode.", listOf("quiet", "visible"))
             string("end_on", "Where to leave the user afterwards: 'home' when the job is done in the background (message sent, " +
                 "setting changed) — the default; 'app' only if they need to see/continue there (playing media, a page to read, " +
                 "a form to finish).", listOf("home", "app"))
@@ -64,6 +81,76 @@ class OperatorTool(private val settings: SettingsStore) : Tool {
 
     override suspend fun run(args: JsonObject): ToolOutcome {
         val task = (args["task"] as? JsonPrimitive)?.contentOrNull ?: return ToolOutcome("Error: task required")
+        val why = (args["why_not_simpler"] as? JsonPrimitive)?.contentOrNull
+        val attention = parseAttention((args["attention"] as? JsonPrimitive)?.contentOrNull)
+        // Tool arguments are model-controlled. Only a tap in Morphy's own UI can confirm.
+        if (attention == Attention.Visible &&
+            kotlin.coroutines.coroutineContext[VisibleChoice]?.request !== args) {
+            return rejectedOutcome(
+                RouteDecision.Rejected(ReasonCode.CONSENT_REQUIRED,
+                    "Morphy needs your permission to operate the visible screen.",
+                    "Choose Open with me to start, or Cancel to keep using your phone."),
+                task, why,
+            )
+        }
+        // Don't consume the one-time shortcut offer when the user already chose the visible backend.
+        val offerStructured = attention != Attention.Visible && why.isNullOrBlank() &&
+            !bhupendra.morphy.device.ToolTiers.recentlyLooked() &&
+            bhupendra.morphy.device.ToolTiers.shouldBounce(task)
+        val decision = selectRoute(
+            routeFacts(task).copy(explicitAttention = attention, structuredDeclined = !offerStructured),
+        )
+        return when (decision.backendNeed()) {
+            bhupendra.morphy.core.operator.ScreenBackendNeed.None -> when (decision) {
+                is RouteDecision.Structured -> structuredOutcome(decision)
+                is RouteDecision.Rejected -> rejectedOutcome(decision, task, why)
+                else -> rejectedOutcome(
+                    afterQuietFailure(ReasonCode.UNSUPPORTED, "This route does not use the screen."),
+                    task, why,
+                )
+            }
+            // Quiet never falls through to the accessibility service, even if a host was reported up
+            // but this build has no session client.
+            bhupendra.morphy.core.operator.ScreenBackendNeed.QuietHost -> rejectedOutcome(
+                afterQuietFailure(ReasonCode.HOST_UNAVAILABLE, "No quiet session client is wired in this build."),
+                task, why,
+            )
+            bhupendra.morphy.core.operator.ScreenBackendNeed.VisibleAccessibility -> runVisible(task, why, args)
+        }
+    }
+
+    private fun structuredOutcome(decision: RouteDecision.Structured): ToolOutcome {
+        val lines = (listOf(decision.chosen) + decision.alternatives).joinToString("\n") { "- id=${it.id} · ${it.label}" }
+        return ToolOutcome(
+            "Not started — these shortcuts may open an app on your screen:\n$lines\n" +
+                "If one does the job, call run_app_action with its id. Visible help starts only with attention=visible " +
+                "after the user chooses Open with me. A quiet failure is not continued on the physical screen.",
+        )
+    }
+
+    private fun rejectedOutcome(decision: RouteDecision.Rejected, task: String, why: String?): ToolOutcome {
+        val openWithMe = ButtonSpec("Open with me", visibleCards.issue(Action.RunTool("operate_phone", visibleArgs(task, why))), ButtonStyle.Filled)
+        val buttons = if (decision.code == ReasonCode.BUSY) listOf(ButtonSpec("Cancel", Action.Dismiss, ButtonStyle.Tonal))
+            else listOf(openWithMe, ButtonSpec("Cancel", Action.Dismiss, ButtonStyle.Tonal))
+        return ToolOutcome(
+            "${decision.explanation} ${decision.nextAction} (${decision.code})",
+            Surface(title = "Not on your screen", icon = "🦾", tone = Tone.Primary, blocks = listOf(
+                Block.Text(task),
+                Block.Text(decision.explanation),
+                Block.Text(decision.nextAction),
+                Block.Buttons(buttons),
+            )),
+        )
+    }
+
+    private fun visibleArgs(task: String, why: String?): String = buildJsonObject {
+        put("task", task)
+        put("attention", "visible")
+        if (!why.isNullOrBlank()) put("why_not_simpler", why)
+    }.toString()
+
+    /** Physical accessibility backend. Only called after an explicit visible choice. */
+    private suspend fun runVisible(task: String, why: String?, args: JsonObject): ToolOutcome {
         val service = OperatorService.instance ?: return ToolOutcome(
             "Operator mode isn't enabled. A card asking the user to turn it on is shown.",
             Surface(title = "Let me use your apps", icon = "🦾", tone = Tone.Primary, blocks = listOf(
@@ -72,19 +159,6 @@ class OperatorTool(private val settings: SettingsStore) : Tool {
                 Block.Buttons(listOf(ButtonSpec("Open settings", Action.RequestPermission(ENABLE), ButtonStyle.Filled))),
             )),
         )
-        // Fastest path first, enforced: if the apps themselves offer a matching action and it wasn't checked, send the
-        // agent back once with the options. A shortcut opens the right screen instantly; the operator takes over the phone.
-        val graph = (service.application as bhupendra.morphy.MorphyApp).graph
-        if (!bhupendra.morphy.device.ToolTiers.recentlyLooked() && bhupendra.morphy.device.ToolTiers.shouldBounce(task)) {
-            val options = graph.catalog.shortcutsForGoal(task, 6)
-            if (options.isNotEmpty()) return ToolOutcome(
-                "Not started — faster routes exist. These app actions match the task:\n" +
-                    options.joinToString("\n") { "- id=${it.key} · ${it.app.label}: ${it.label}" } +
-                    "\nIf one does the job (or gets to the right screen), call run_app_action first; operate_phone then " +
-                    "continues from that screen. If none fits, call operate_phone again (same task) with why_not_simpler."
-            )
-        }
-        val why = (args["why_not_simpler"] as? JsonPrimitive)?.contentOrNull
         val s = settings.state.value
         val provider = s.provider() ?: return ToolOutcome("No AI brain connected.")
         // If invoked from the floating assistant, get it out of the way so the app underneath can be operated.
@@ -166,3 +240,16 @@ class OperatorTool(private val settings: SettingsStore) : Tool {
         private val STAY = Regex("\\b(show me|let me see|leave me|stay|keep it open|open (it|the)|play|watch|read)\\b", RegexOption.IGNORE_CASE)
     }
 }
+
+// Bind the visible choice to this one card invocation, outside the model's JSON.
+private class VisibleChoice(val request: JsonObject) :
+    kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<VisibleChoice>
+}
+
+private val visibleCards = bhupendra.morphy.core.operator.OneShotChoice<Action.RunTool>()
+
+internal suspend fun runTappedTool(tool: Tool, args: JsonObject, action: Action.RunTool): ToolOutcome =
+    if (tool.spec.name == "operate_phone" && visibleCards.consume(action)) {
+        kotlinx.coroutines.withContext(VisibleChoice(args)) { tool.run(args) }
+    } else tool.run(args)

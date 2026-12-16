@@ -9,6 +9,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import bhupendra.morphy.MorphyApp
 import bhupendra.morphy.core.operator.Screen
+import bhupendra.morphy.core.operator.ScreenBackend
 import bhupendra.morphy.core.operator.ScreenSnapshot
 import bhupendra.morphy.core.operator.Target
 import bhupendra.morphy.core.operator.UiAction
@@ -21,8 +22,10 @@ import kotlin.coroutines.resume
  * Morphy's hands and eyes inside other apps. Reads the active window's accessibility tree into a compact
  * list of elements and performs taps, typing, scrolling and global actions on them.
  * Only used while an operator task is running; it does nothing on its own.
+ * This is the visible backend: quiet sessions never fall through to it.
  */
 class OperatorService : AccessibilityService(), Screen {
+    override val backend: ScreenBackend = ScreenBackend.Visible
 
     companion object {
         @Volatile var instance: OperatorService? = null

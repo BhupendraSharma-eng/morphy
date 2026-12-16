@@ -11,6 +11,7 @@ import bhupendra.morphy.auto.AutoReplyTools
 import bhupendra.morphy.auto.RuleStore
 import bhupendra.morphy.auto.autoCard
 import bhupendra.morphy.core.agent.Agent
+import bhupendra.morphy.core.operator.CapabilityRegistry
 import bhupendra.morphy.core.agent.AskUserTool
 import bhupendra.morphy.core.agent.RenderUiTool
 import bhupendra.morphy.core.agent.ToolRegistry
@@ -29,6 +30,7 @@ import bhupendra.morphy.device.LocalIntents
 import bhupendra.morphy.device.NotificationFeed
 import bhupendra.morphy.device.UniversalSearch
 import bhupendra.morphy.operator.OperatorTool
+import bhupendra.morphy.operator.routeFacts
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -98,8 +100,12 @@ class AppGraph(val app: Application) {
         // Digesting search results is background work: use the fast tier.
         if (s.aiEnabled && s.brain == Brain.OpenRouter && s.apiKey.isNotBlank()) WebSearchBackend(s.apiKey, s.fastModel.ifBlank { s.model }, s.baseUrl) else null
     })
+    /** No package has passed quiet-screen tests in M0. An empty registry keeps quiet mode off. */
+    val quietCapabilities = CapabilityRegistry()
     val registry: ToolRegistry = ToolRegistry((tools.all + autoTools.all + web.all + RenderUiTool() +
-        AskUserTool { surface -> runtime.prompt(surface) } + OperatorTool(settings) + bhupendra.morphy.data.KeepTrackTool(spaces) + bhupendra.morphy.data.LaterTool(later) + lookAtScreen +
+        AskUserTool { surface -> runtime.prompt(surface) } + OperatorTool(settings) { task ->
+            routeFacts(catalog, quietCapabilities, task)
+        } + bhupendra.morphy.data.KeepTrackTool(spaces) + bhupendra.morphy.data.LaterTool(later) + lookAtScreen +
         bhupendra.morphy.auto.ReplyInChatTool { forYou }).map(ledger::wrap))   // lazy: forYou is built after the runtime
 
     private val historyFile = File(app.filesDir, "conversation.json")

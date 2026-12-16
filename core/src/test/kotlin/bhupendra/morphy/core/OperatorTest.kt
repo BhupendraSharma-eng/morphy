@@ -5,6 +5,8 @@ import bhupendra.morphy.core.llm.LlmProvider
 import bhupendra.morphy.core.llm.LlmRequest
 import bhupendra.morphy.core.llm.Msg
 import bhupendra.morphy.core.llm.ToolCall
+import bhupendra.morphy.core.operator.ChangeKind
+import bhupendra.morphy.core.operator.FakeScreen
 import bhupendra.morphy.core.operator.OperatorLoop
 import bhupendra.morphy.core.operator.OperatorUi
 import bhupendra.morphy.core.operator.Screen
@@ -161,5 +163,53 @@ class OperatorTest {
             "give_up" to """{"reason":"loop"}""")
         OperatorLoop(p, phone, Ui(true)).run("find the AI group")
         assertTrue(p.requests.last().messages.filterIsInstance<Msg.ToolResult>().any { it.content.contains("going in circles") })
+    }
+
+    @Test fun `a stale element is not acted on`() = runTest {
+        val screen = FakeScreen.open()
+        screen.observe()
+        screen.host.change(screen.sessionId, ChangeKind.Content)
+        assertEquals("stale observation", screen.act(UiAction.Tap(1), "once"))
+        assertTrue(screen.appliedActions.isEmpty())
+    }
+
+    @Test fun `cancellation fences input before it is acknowledged and does not act`() = runTest {
+        val screen = FakeScreen.open()
+        screen.observe()
+        val ack = screen.cancel()
+        assertTrue(ack.acknowledged && ack.fenced)
+        assertFalse(ack.already)
+        assertEquals(listOf("fence:${screen.sessionId}", "ack:${screen.sessionId}"), screen.host.events())
+        val again = screen.cancel()
+        assertTrue(again.already && again.acknowledged && again.fenced)
+        assertEquals("cancelled", screen.act(UiAction.Tap(1), "after"))
+        assertTrue(screen.appliedActions.isEmpty())
+        assertEquals(2, screen.host.events().size)
+    }
+
+    @Test fun `replaying a request id does not act twice`() = runTest {
+        val screen = FakeScreen.open()
+        screen.observe()
+        assertEquals("ok", screen.act(UiAction.Tap(1), "same"))
+        assertEquals("replayed", screen.act(UiAction.Tap(1), "same"))
+        assertEquals(1, screen.appliedActions.size)
+        assertEquals(1, screen.host.appliedCount(screen.sessionId))
+    }
+
+    @Test fun `the operator loop stops once the screen is cancelled`() = runTest {
+        val fake = FakeScreen.open()
+        val phone = object : Screen by fake {
+            override suspend fun act(action: UiAction): String {
+                val result = fake.act(action)
+                fake.cancel()
+                return result
+            }
+        }
+        val p = Script("tap" to """{"id":1}""", "tap" to """{"id":1}""", "done" to """{"summary":"no"}""")
+        val r = OperatorLoop(p, phone, Ui(true), settleMs = 0).run("tap go")
+        assertFalse(r.success)
+        assertEquals("Stopped.", r.summary)
+        assertEquals(1, fake.appliedActions.size)
+        assertEquals(1, p.requests.size)
     }
 }

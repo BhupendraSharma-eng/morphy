@@ -233,7 +233,7 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
             is Action.RunTool -> scope?.launch {
                 val tool = graph.registry[action.name] ?: return@launch
                 val args = runCatching { Json.parseToJsonElement(action.argsJson) as JsonObject }.getOrDefault(JsonObject(emptyMap()))
-                val out = tool.run(args)
+                val out = bhupendra.morphy.operator.runTappedTool(tool, args, action)
                 graph.canvas.add(out.surface?.let { CanvasItem.Card(it) } ?: CanvasItem.Notice(out.result, error = false))
             }
             is Action.DismissNotifications -> NotificationFeed.dismiss(action.keys)

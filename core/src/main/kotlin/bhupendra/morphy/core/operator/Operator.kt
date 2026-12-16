@@ -35,8 +35,20 @@ sealed interface UiAction {
     data class OpenApp(val name: String) : UiAction
 }
 
+/** Which display a [Screen] is allowed to touch. Quiet must never be implemented by the physical one. */
+enum class ScreenBackend { Visible, Quiet }
+
 /** The phone, as the operator sees and touches it. */
 interface Screen {
+    /** Physical accessibility is the visible backend. A quiet session uses a different implementation. */
+    val backend: ScreenBackend get() = ScreenBackend.Visible
+
+    /**
+     * True after input has been fenced. The loop checks this before every model call and before every
+     * action so a stop cannot be followed by another tap.
+     */
+    fun isCancelled(): Boolean = false
+
     suspend fun observe(): ScreenSnapshot
     fun target(id: Int): Target?
     /** Performs the action; returns a short outcome ("tapped", "no such element", …). */
@@ -92,6 +104,10 @@ class OperatorLoop(
         // Most steps are simple ("tap Search"): think briefly. Escalate to full reasoning only after trouble.
         var thinkHard = false
         for (step in 1..maxSteps) {
+            if (screen.isCancelled()) {
+                trace("step $step: cancelled")
+                return OperatorResult(false, "Stopped.", step - 1)
+            }
             val effort = if (thinkHard) deepEffort else "low"
             thinkHard = false
             val t0 = System.currentTimeMillis()
@@ -155,7 +171,15 @@ class OperatorLoop(
                             val t1 = System.currentTimeMillis()
                             if (action is UiAction.Tap && screen.target(action.id)?.label?.let { SENT.containsMatchIn(it) } == true) sent = true
                             if (action is UiAction.Type && action.enter) sent = true
+                            if (screen.isCancelled()) {
+                                trace("step $step: cancelled before the action")
+                                return OperatorResult(false, "Stopped.", step - 1)
+                            }
                             val r = screen.act(action)
+                            if (screen.isCancelled()) {
+                                trace("step $step: cancelled")
+                                return OperatorResult(false, "Stopped.", step)
+                            }
                             if (settleMs > 0) delay(settleMs) else screen.settle(action)
                             val now = screen.observe()
                             val unchanged = now.tree == last.tree && action !is UiAction.OpenApp

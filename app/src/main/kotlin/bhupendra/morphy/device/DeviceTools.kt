@@ -22,6 +22,8 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import android.view.KeyEvent
 import bhupendra.morphy.core.agent.Risk
+import bhupendra.morphy.core.operator.shortcutDestinationVerified
+import bhupendra.morphy.operator.declaredShortcutPackage
 import bhupendra.morphy.core.agent.SchemaBuilder
 import bhupendra.morphy.core.agent.Tool
 import bhupendra.morphy.core.agent.ToolOutcome
@@ -242,6 +244,10 @@ class DeviceTools(
             "there (e.g. typing the message), operate_phone continues from that screen in just a few steps.",
         Risk.Handoff, listOf("id"), { string("id", "id from find_app_actions") }) { a ->
         val sc = a.s("id")?.let(catalog::shortcutByKey) ?: return@tool ToolOutcome("Unknown action id — call find_app_actions first.")
+        val declared = declaredShortcutPackage(sc.info)
+        if (!shortcutDestinationVerified(sc.app.pkg, declared)) {
+            return@tool ToolOutcome("Not opened: that action's destination is $declared, not ${sc.app.pkg}.")
+        }
         ToolOutcome(if (withContext(Dispatchers.Main) { catalog.launchShortcut(sc) }) "Opened ${sc.app.label}: ${sc.label}." else "Couldn't run that action.")
     }
 

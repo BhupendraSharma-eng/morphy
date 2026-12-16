@@ -298,7 +298,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             } else viewModelScope.launch {
                 val tool = graph.registry[action.name] ?: return@launch
                 val args = runCatching { json.parseToJsonElement(action.argsJson) as JsonObject }.getOrDefault(JsonObject(emptyMap()))
-                val out = tool.run(args)
+                val out = bhupendra.morphy.operator.runTappedTool(tool, args, action)
                 canvas += out.surface?.let { CanvasItem.Card(it) } ?: CanvasItem.Notice(out.result, error = false)
             }
             is Action.RequestPermission -> send(UiEvent.RequestPermission(action.permission))
