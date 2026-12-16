@@ -26,6 +26,7 @@
     <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
 
     <queries>
+        <package android:name="local.scout.drop" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -36,6 +37,8 @@
         <intent>
             <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
         </intent>
+        <!-- Explicit catalog pilot. Visible whether the host is a user install or a system image. -->
+        <package android:name="org.morphy.host" />
     </queries>
 
     <application
@@ -47,6 +50,11 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Morphy"
         android:enableOnBackInvokedCallback="true">
+
+        <!-- Reviewed host SHA-256 certificates, comma-separated. Empty disables the catalog pilot. -->
+        <meta-data
+            android:name="bhupendra.morphy.pilot.HOST_SIGNER_SHA256"
+            android:value="" />
 
         <activity
             android:name=".MainActivity"
