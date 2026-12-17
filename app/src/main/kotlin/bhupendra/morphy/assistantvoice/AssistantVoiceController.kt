@@ -32,9 +32,13 @@ import bhupendra.morphy.core.assistantvoice.blockReason
 import bhupendra.morphy.core.assistantvoice.decideHandsFree
 import bhupendra.morphy.core.assistantvoice.guidance
 import bhupendra.morphy.core.assistantvoice.microphoneForegroundServiceAllowed
+import bhupendra.morphy.core.assistantvoice.DictationDecision
+import bhupendra.morphy.core.assistantvoice.decideDictation
 import bhupendra.morphy.core.handsfree.HandsFreeCall
+import bhupendra.morphy.core.handsfree.HandsFreeDeviceSignals
 import bhupendra.morphy.core.handsfree.HandsFreeMode
 import bhupendra.morphy.core.handsfree.HandsFreeStartPolicy
+import bhupendra.morphy.device.Network
 
 /**
  * Binds the assistant panel to [AssistantSession.graph.live] without opening the microphone on its own.
@@ -139,14 +143,13 @@ internal fun readFacts(context: Context, session: AssistantSession, userGesture:
     val cap = settings.liveCapUsd
     val spent = session.graph.liveUsage.month.value.usd
     val role = context.getSystemService(RoleManager::class.java)
-    val keyguard = context.getSystemService(KeyguardManager::class.java)
     val importance = ActivityManager.RunningAppProcessInfo().also(ActivityManager::getMyMemoryState).importance
     val roleAvailable = role?.isRoleAvailable(RoleManager.ROLE_ASSISTANT) == true
     return HandsFreeFacts(
         phase = session.graph.live.state.value.asPhase(),
         assistantRoleHeld = role != null && roleAvailable && role.isRoleHeld(RoleManager.ROLE_ASSISTANT),
         assistantRoleAvailable = roleAvailable,
-        deviceUnlocked = keyguard != null && !keyguard.isKeyguardLocked && !keyguard.isDeviceLocked,
+        deviceUnlocked = context.deviceUnlocked(),
         microphoneGranted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
         aiEnabled = settings.aiEnabled,
         googleKeyPresent = settings.googleApiKey.isNotBlank(),
@@ -155,7 +158,8 @@ internal fun readFacts(context: Context, session: AssistantSession, userGesture:
         call = context.handsFreeCall(),
         audioMode = context.handsFreeMode(),
         budgetCapUsd = cap,
-        foregroundServiceAllowed = microphoneForegroundServiceAllowed(importance, sessionVisible = true),
+        online = runCatching { Network.online(context) }.getOrDefault(false),
+        foregroundServiceAllowed = microphoneForegroundServiceAllowed(importance, sessionVisible = sessionInFront(session)),
         dictationListening = session.listening,
         dictationDraft = session.input,
         textBusy = session.busy != Busy.Idle,
@@ -165,15 +169,16 @@ internal fun readFacts(context: Context, session: AssistantSession, userGesture:
 private fun HandsFreeFacts.guidance(reason: BlockReason): VoiceGuidance =
     guidance(reason, assistantRoleAvailable, budgetCapUsd)
 
+internal fun Context.deviceUnlocked(): Boolean {
+    val keyguard = getSystemService(KeyguardManager::class.java) ?: return false
+    return !keyguard.isKeyguardLocked && !keyguard.isDeviceLocked
+}
+
 @Suppress("DEPRECATION")
 private fun Context.handsFreeCall(): HandsFreeCall {
-    val phone = getSystemService(TelephonyManager::class.java) ?: return HandsFreeCall.Idle
-    val state = runCatching { phone.callState }.getOrDefault(TelephonyManager.CALL_STATE_IDLE)
-    return when (state) {
-        TelephonyManager.CALL_STATE_RINGING -> HandsFreeCall.Ringing
-        TelephonyManager.CALL_STATE_OFFHOOK -> HandsFreeCall.OffHook
-        else -> HandsFreeCall.Idle
-    }
+    val phone = getSystemService(TelephonyManager::class.java)
+    val state = phone?.let { runCatching { it.callState }.getOrNull() }
+    return HandsFreeDeviceSignals.combinedCall(handsFreeMode(), state)
 }
 
 private fun Context.handsFreeMode(): HandsFreeMode {
@@ -198,8 +203,8 @@ internal fun LiveSession.State.asPhase(): HandsFreePhase = when (this) {
 
 /**
  * Calls `live.start()` only while the session is in front and the gates still pass.
- * [LiveSession.start] swallows a foreground-service denial and opens the mic anyway, so a restricted
- * process returns guidance here and does not call it.
+ * A restricted process never reaches it. The live client keeps the recorder closed until the
+ * foreground service for that generation is promoted.
  */
 internal fun startLive(context: Context, session: AssistantSession): VoiceGuidance? {
     if (!sessionInFront(session)) return null
@@ -220,9 +225,31 @@ internal fun startLive(context: Context, session: AssistantSession): VoiceGuidan
 }
 
 internal fun guidanceForLiveResult(result: String): VoiceGuidance = when (result) {
-    "mic" -> guidance(BlockReason.MicrophoneMissing)
+    "mic", HandsFreeStartPolicy.MSG_MIC -> guidance(BlockReason.MicrophoneMissing)
+    HandsFreeStartPolicy.MSG_FOREGROUND -> guidance(BlockReason.ForegroundServiceRestricted)
+    HandsFreeStartPolicy.MSG_OFFLINE -> guidance(BlockReason.Offline)
+    HandsFreeStartPolicy.MSG_KEYGUARD -> guidance(BlockReason.DeviceLocked)
+    HandsFreeStartPolicy.MSG_CALL -> guidance(BlockReason.PhoneCall)
+    HandsFreeStartPolicy.MSG_AUDIO -> guidance(BlockReason.AudioBusy)
+    HandsFreeStartPolicy.MSG_AI_OFF -> guidance(BlockReason.AiDisabled)
+    HandsFreeStartPolicy.MSG_NO_KEY -> guidance(BlockReason.GoogleKeyMissing)
+    HandsFreeStartPolicy.MSG_NOT_USER -> guidance(BlockReason.NotUserInitiated)
     else -> VoiceGuidance(result, actions = if (result.contains("Settings")) listOf(GuidanceAction.Settings) else emptyList())
 }
+
+/** Dictation's explicit tap. Hands-free, lock, a call, and being offline leave the microphone closed. */
+internal fun decideAssistantDictation(
+    context: Context,
+    session: AssistantSession,
+    recognizerAvailable: Boolean,
+): DictationDecision = decideDictation(
+    handsFreeActive = session.graph.live.active,
+    deviceUnlocked = context.deviceUnlocked(),
+    call = context.handsFreeCall(),
+    mode = context.handsFreeMode(),
+    online = runCatching { Network.online(context) }.getOrDefault(false),
+    recognizerAvailable = recognizerAvailable,
+)
 
 private fun sessionInFront(session: AssistantSession): Boolean =
     session.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)

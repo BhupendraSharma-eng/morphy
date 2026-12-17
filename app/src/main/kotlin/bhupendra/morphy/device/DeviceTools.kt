@@ -15,8 +15,10 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
@@ -24,14 +26,70 @@ import android.provider.Settings
 import android.view.KeyEvent
 import bhupendra.morphy.core.agent.Risk
 import bhupendra.morphy.core.intents.AlarmRequest
+import bhupendra.morphy.core.intents.CallChoice
+import bhupendra.morphy.core.intents.ClockReport
+import bhupendra.morphy.core.intents.ContactRow
+import bhupendra.morphy.core.intents.DialRequest
+import bhupendra.morphy.core.intents.DialRoute
+import bhupendra.morphy.core.intents.EventDraft
+import bhupendra.morphy.core.intents.FlashlightReading
+import bhupendra.morphy.core.intents.LinkRequest
+import bhupendra.morphy.core.intents.ListedAction
 import bhupendra.morphy.core.intents.MediaEffect
 import bhupendra.morphy.core.intents.MediaVerb
+import bhupendra.morphy.core.intents.PhoneQuestion
+import bhupendra.morphy.core.intents.PhoneSnapshot
+import bhupendra.morphy.core.intents.PlaceKind
+import bhupendra.morphy.core.intents.PlaceLaunch
+import bhupendra.morphy.core.intents.Ringer
+import bhupendra.morphy.core.intents.SearchText
+import bhupendra.morphy.core.intents.SettingsRequest
 import bhupendra.morphy.core.intents.TimerRequest
+import bhupendra.morphy.core.intents.TorchView
+import bhupendra.morphy.core.intents.VolumeRequest
+import bhupendra.morphy.core.intents.actionResult
+import bhupendra.morphy.core.intents.answerPhone
+import bhupendra.morphy.core.intents.browserSearchQuery
+import bhupendra.morphy.core.intents.browserSearchResult
+import bhupendra.morphy.core.intents.chooseCall
+import bhupendra.morphy.core.intents.classifyLink
+import bhupendra.morphy.core.intents.cleanPlace
+import bhupendra.morphy.core.intents.clockPageResult
+import bhupendra.morphy.core.intents.contactLikeNeedle
+import bhupendra.morphy.core.intents.contactMatch
 import bhupendra.morphy.core.intents.decideAlarm
+import bhupendra.morphy.core.intents.describeActions
+import bhupendra.morphy.core.intents.describeAppShortcuts
+import bhupendra.morphy.core.intents.describeContactLookup
+import bhupendra.morphy.core.intents.dialResult
+import bhupendra.morphy.core.intents.draftEvent
+import bhupendra.morphy.core.intents.eventResult
 import bhupendra.morphy.core.intents.exactInt
+import bhupendra.morphy.core.intents.formatPhoneTime
 import bhupendra.morphy.core.intents.formatWhen
+import bhupendra.morphy.core.intents.linkResult
+import bhupendra.morphy.core.intents.matchActions
+import bhupendra.morphy.core.intents.parseDialNumber
+import bhupendra.morphy.core.intents.phoneQuestionFor
+import bhupendra.morphy.core.intents.placeResult
+import bhupendra.morphy.core.intents.readableBattery
+import bhupendra.morphy.core.intents.reportAlarm
+import bhupendra.morphy.core.intents.reportTimer
 import bhupendra.morphy.core.intents.resolveMedia
+import bhupendra.morphy.core.intents.resolveSettingsPanel
+import bhupendra.morphy.core.intents.ringerResult
+import bhupendra.morphy.core.intents.ringerShouldApply
+import bhupendra.morphy.core.intents.settingsResult
+import bhupendra.morphy.core.intents.smsAddress
+import bhupendra.morphy.core.intents.smsResult
+import bhupendra.morphy.core.intents.storageBytes
 import bhupendra.morphy.core.intents.timerFromParts
+import bhupendra.morphy.core.intents.torchResult
+import bhupendra.morphy.core.intents.volumeLabel
+import bhupendra.morphy.core.intents.volumePercent
+import bhupendra.morphy.core.intents.volumeRequest
+import bhupendra.morphy.core.intents.volumeResult
+import bhupendra.morphy.core.intents.volumeStep
 import bhupendra.morphy.core.operator.shortcutDestinationVerified
 import bhupendra.morphy.operator.declaredShortcutPackage
 import bhupendra.morphy.core.agent.SchemaBuilder
@@ -50,14 +108,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import kotlin.math.roundToInt
-
 internal fun JsonObject.s(k: String): String? = (this[k] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
 internal fun JsonObject.n(k: String): Double? = (this[k] as? JsonPrimitive)?.let { it.doubleOrNull ?: it.contentOrNull?.toDoubleOrNull() }
 internal fun JsonObject.b(k: String): Boolean? = (this[k] as? JsonPrimitive)?.let { it.booleanOrNull ?: it.contentOrNull?.toBooleanStrictOrNull() }
@@ -82,11 +140,18 @@ class DeviceTools(
     private val audio = context.getSystemService(AudioManager::class.java)
     @Volatile var torchOn = false
         private set
+    /** False until the camera callback has reported a mode. A default of off would be a guess. */
+    @Volatile var torchKnown = false
+        private set
     val scoutDrop = ScoutDropShare(context)
 
     init {
         camera.registerTorchCallback(object : CameraManager.TorchCallback() {
-            override fun onTorchModeChanged(cameraId: String, enabled: Boolean) { torchOn = enabled }
+            override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                torchOn = enabled
+                torchKnown = true
+            }
+            override fun onTorchModeUnavailable(cameraId: String) { torchKnown = false }
         }, Handler(Looper.getMainLooper()))
         (context.applicationContext as? Application)?.let { app -> runCatching { scoutDrop.install(app) } }
     }
@@ -127,11 +192,14 @@ class DeviceTools(
         ToolOutcome(if (found.isEmpty()) "No apps found." else found.joinToString("\n") { "${it.label} (${it.pkg})" })
     }
 
-    /** Timers Morphy started (the clock app owns them; we remember when they end, for Spaces → Active). */
+    /**
+     * Kept so Spaces can show a countdown when one is actually known.
+     * Asking the clock to start a timer does not add one: Android does not report it back.
+     */
     data class RunningTimer(val label: String, val endsAt: Long)
     val timers = kotlinx.coroutines.flow.MutableStateFlow<List<RunningTimer>>(emptyList())
 
-    val timer = tool("set_timer", "Setting a timer", "Start a countdown timer.", Risk.Act,
+    val timer = tool("set_timer", "Setting a timer", "Ask the clock app to start a countdown. Android does not report whether it started.", Risk.Act,
         params = {
             integer("minutes", "Minutes"); integer("seconds", "Extra seconds"); string("label", "What it's for")
         }) { a ->
@@ -143,14 +211,24 @@ class DeviceTools(
             .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
             .apply { a.s("label")?.let { putExtra(AlarmClock.EXTRA_MESSAGE, it) } })
         val pretty = if (secs >= 60) "${secs / 60} min" + (if (secs % 60 > 0) " ${secs % 60}s" else "") else "${secs}s"
-        if (ok) timers.value = timers.value.filter { it.endsAt > System.currentTimeMillis() } +
-            RunningTimer(a.s("label") ?: "Timer · $pretty", System.currentTimeMillis() + secs * 1000L)
-        if (!ok) ToolOutcome("No clock app can set timers.")
-        else ToolOutcome("Timer set for $pretty. It shows in Spaces → Active with a live countdown.", card("⏱️", "Timer running",
-            Block.Metric(pretty, a.s("label") ?: "Countdown started"), tone = Tone.Tertiary))
+        when (val report = reportTimer(pretty, ok)) {
+            is ClockReport.Failed -> ToolOutcome(report.message)
+            is ClockReport.Verified -> ToolOutcome(report.message)
+            is ClockReport.Unconfirmed -> ToolOutcome(report.message, card("⏱️", "Timer not confirmed",
+                Block.Text(report.message),
+                Block.Buttons(listOf(ButtonSpec("Show timers", Action.RunTool("show_clock", """{"which":"timers"}"""), ButtonStyle.Tonal)))))
+        }
     }
 
-    val alarm = tool("set_alarm", "Setting an alarm", "Set an alarm at a 24-hour time. today or tomorrow is honored only when that is the clock's next ring; the hour is never moved to force a match.", Risk.Act,
+    val showClock = tool("show_clock", "Opening the clock", "Open the clock app on its timers or alarms. This does not create or cancel one.", Risk.Handoff,
+        listOf("which"), { string("which", "timers or alarms", listOf("timers", "alarms")) }) { a ->
+        val which = a.s("which")
+        if (which != "timers" && which != "alarms") return@tool ToolOutcome(clockPageResult(which ?: "", launched = false))
+        val ok = start(Intent(if (which == "timers") AlarmClock.ACTION_SHOW_TIMERS else AlarmClock.ACTION_SHOW_ALARMS))
+        ToolOutcome(clockPageResult(which, ok))
+    }
+
+    val alarm = tool("set_alarm", "Setting an alarm", "Ask the clock for a 24-hour time. today or tomorrow is honored only when that is the clock's next ring. The alarm counts as set only when Android's next alarm moves to that time.", Risk.Act,
         listOf("hour", "minute"), {
             integer("hour", "0-23"); integer("minute", "0-59"); string("label", "Optional label")
             string("day", "today or tomorrow, optional")
@@ -158,49 +236,66 @@ class DeviceTools(
         val h = a.n("hour")?.let(::exactInt) ?: return@tool ToolOutcome("That isn't a clock time, so I didn't set an alarm.")
         val m = if ("minute" in a) a.n("minute")?.let(::exactInt) ?: return@tool ToolOutcome("That isn't a clock time, so I didn't set an alarm.") else 0
         when (val decision = decideAlarm(h, m, a.s("day"), java.time.LocalDateTime.now())) {
-            is AlarmRequest.Set -> {
-                val ok = start(Intent(AlarmClock.ACTION_SET_ALARM)
-                    .putExtra(AlarmClock.EXTRA_HOUR, decision.hour).putExtra(AlarmClock.EXTRA_MINUTES, decision.minute)
-                    .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                    .apply { a.s("label")?.let { putExtra(AlarmClock.EXTRA_MESSAGE, it) } })
-                val t = formatWhen(decision.at)
-                if (ok) catalog.habits.recordAlarm(decision.hour, decision.minute)
-                if (!ok) ToolOutcome("No clock app can set alarms.")
-                else ToolOutcome("Alarm set for $t.", card("⏰", "Alarm set", Block.Metric(t, a.s("label") ?: "Wake up"), tone = Tone.Secondary))
-            }
+            is AlarmRequest.Set -> alarmOutcome(decision, a.s("label"))
             is AlarmRequest.Rejected -> ToolOutcome(decision.message)
             is AlarmRequest.Confirm -> ToolOutcome(decision.message)
             AlarmRequest.None -> ToolOutcome("That isn't a clock time, so I didn't set an alarm.")
         }
     }
 
-    val flashlight = tool("flashlight", "Flashlight", "Turn the flashlight on or off.", Risk.Act,
+    val flashlight = tool("flashlight", "Flashlight", "Turn the flashlight on or off. The result is confirmed only after the camera reports that mode.", Risk.Act,
         listOf("on"), { boolean("on", "true to turn on") }) { a ->
-        val on = a.b("on") ?: !torchOn
-        val id = camera.cameraIdList.firstOrNull {
-            camera.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-        } ?: return@tool ToolOutcome("This phone has no flashlight.")
-        camera.setTorchMode(id, on)
-        torchOn = on
-        ToolOutcome("Flashlight ${if (on) "on" else "off"}.")
+        val on = a.b("on") ?: return@tool ToolOutcome("Say whether the flashlight should be on or off. I didn't change it.")
+        val idResult = runCatching { flashCameraId() }
+        if (idResult.isFailure) return@tool ToolOutcome("I couldn't reach the camera, so I didn't change the flashlight.")
+        val before = TorchView(torchKnown, torchOn)
+        val id = idResult.getOrNull()
+        if (id == null) return@tool ToolOutcome(torchResult(absent = true, requestedOn = on, before = before, accepted = false, after = before))
+        if (before.known && before.on == on) return@tool ToolOutcome(torchResult(absent = false, requestedOn = on, before = before, accepted = true, after = before))
+        val accepted = runCatching { camera.setTorchMode(id, on) }.isSuccess
+        val after = if (accepted && torchKnown && torchOn == on) TorchView(true, torchOn) else TorchView(false, false)
+        ToolOutcome(torchResult(absent = false, requestedOn = on, before = before, accepted = accepted, after = after))
     }
 
-    val volume = tool("set_volume", "Adjusting volume", "Set a volume level in percent.", Risk.Act,
+    val volume = tool("set_volume", "Adjusting volume", "Set a volume level in percent. Out of range and fractional values are refused. The result is the level read back.", Risk.Act,
         listOf("percent"), {
-            integer("percent", "0-100")
-            string("stream", "Which volume", listOf("media", "ring", "alarm", "notification"))
+            integer("percent", "0-100, a whole number")
+            string("stream", "Which volume. Omitted means media.", listOf("media", "ring", "alarm", "notification"))
         }) { a ->
-        val stream = when (a.s("stream")) {
-            "ring" -> AudioManager.STREAM_RING
-            "alarm" -> AudioManager.STREAM_ALARM
-            "notification" -> AudioManager.STREAM_NOTIFICATION
-            else -> AudioManager.STREAM_MUSIC
+        when (val request = volumeRequest(a.n("percent"), a.s("stream"))) {
+            is VolumeRequest.Rejected -> ToolOutcome(request.message)
+            is VolumeRequest.Set -> {
+                val stream = when (request.stream) {
+                    bhupendra.morphy.core.intents.VolumeStream.Media -> AudioManager.STREAM_MUSIC
+                    bhupendra.morphy.core.intents.VolumeStream.Ring -> AudioManager.STREAM_RING
+                    bhupendra.morphy.core.intents.VolumeStream.Alarm -> AudioManager.STREAM_ALARM
+                    bhupendra.morphy.core.intents.VolumeStream.Notification -> AudioManager.STREAM_NOTIFICATION
+                }
+                val max = audio.getStreamMaxVolume(stream)
+                if (max < 1) return@tool ToolOutcome("This phone has no ${volumeLabel(request.stream)} volume to set.")
+                val applied = runCatching {
+                    audio.setStreamVolume(stream, volumeStep(request.percent, max), AudioManager.FLAG_SHOW_UI)
+                }.isSuccess
+                val read = if (applied) runCatching { audio.getStreamVolume(stream) }.getOrNull() else null
+                ToolOutcome(volumeResult(request.stream, request.percent, max, applied, read))
+            }
         }
-        val pct = (a.n("percent") ?: 50.0).coerceIn(0.0, 100.0)
-        val max = audio.getStreamMaxVolume(stream)
-        runCatching { audio.setStreamVolume(stream, (max * pct / 100).roundToInt(), AudioManager.FLAG_SHOW_UI) }
-            .fold({ ToolOutcome("${a.s("stream") ?: "media"} volume set to ${pct.roundToInt()}%.") },
-                { ToolOutcome("Couldn't change that volume (Do Not Disturb may block it).") })
+    }
+
+    val ringer = tool("set_ringer", "Ringer", "Set the ringer to silent, vibrate, or normal. Confirmed by reading the mode back. Does not open settings on its own.", Risk.Act,
+        listOf("mode"), { string("mode", "silent, vibrate, or normal", listOf("silent", "vibrate", "normal")) }) { a ->
+        val requested = when (a.s("mode")) {
+            "silent" -> Ringer.Silent
+            "vibrate" -> Ringer.Vibrate
+            "normal" -> Ringer.Normal
+            else -> return@tool ToolOutcome("Say silent, vibrate, or normal. I didn't change the ringer.")
+        }
+        val before = readRinger()
+        if (!ringerShouldApply(requested, before)) {
+            return@tool ToolOutcome(ringerResult(requested, before, accepted = true, after = before))
+        }
+        val accepted = runCatching { audio.ringerMode = ringerCode(requested) }.isSuccess
+        ToolOutcome(ringerResult(requested, before, accepted, readRinger()))
     }
 
     val media = tool("media_control", "Controlling playback", "Play, pause, resume, stop, next or previous. Pause never resumes, and stop never toggles.", Risk.Act,
@@ -241,24 +336,34 @@ class DeviceTools(
             .putExtra(SearchManager.QUERY, query)
             .putExtra(android.provider.MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*"))
         val label = catalog.resolve(pkg)?.label ?: pkg
-        ToolOutcome(if (ok) "Asked $label to play “$query”. It starts playing on its own." else "$label couldn't start playback; try operate_phone.")
+        ToolOutcome(if (ok) "Asked $label to play “$query”. I can't see whether it started." else "$label couldn't start playback. Nothing is playing from this request.")
     }
 
-    val status = tool("device_status", "Checking the phone", "Battery, charging, network, next alarm, volume, time.") {
-        ToolOutcome(statusText())
+    val status = tool("device_status", "Checking the phone", "Read battery, charging, network, next alarm, volume, ringer, flashlight, storage, or the time. A missing reading stays unknown.",
+        params = { string("part", "Optional: battery, charging, time, alarm, network, ringer, volume, flashlight, storage, or status") }) { a ->
+        val raw = if ("part" in a) a.s("part") else null
+        val question = when {
+            "part" !in a || raw == null -> PhoneQuestion.Overview
+            else -> phoneQuestionFor(raw) ?: return@tool ToolOutcome("I don't have a reading called '$raw'. I didn't guess one.")
+        }
+        ToolOutcome(answerPhone(question, snapshot()))
     }
 
-    val webSearch = tool("open_browser_search", "Opening browser", "Open a search in the browser. ONLY when the user explicitly asks to open/browse it themselves — to answer questions, use web_search / search_news instead.", Risk.Handoff,
+    val webSearch = tool("open_browser_search", "Opening browser", "Hand a search to the search app. ONLY when the user explicitly asks to open it themselves. Does not open a browser if no search app accepts it.", Risk.Handoff,
         listOf("query"), { string("query", "Search query") }) { a ->
-        val q = a.s("query").orEmpty()
-        val ok = start(Intent(Intent.ACTION_WEB_SEARCH).putExtra(SearchManager.QUERY, q)) ||
-            start(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))))
-        ToolOutcome(if (ok) "Opened search results for '$q'." else "No browser available.")
+        when (val query = browserSearchQuery(a.s("query"))) {
+            is SearchText.Rejected -> ToolOutcome(query.message)
+            is SearchText.Ready -> ToolOutcome(browserSearchResult(query.query, start(Intent(Intent.ACTION_WEB_SEARCH).putExtra(SearchManager.QUERY, query.query))))
+        }
     }
 
-    val openUrl = tool("open_url", "Opening link", "Open a URL or deep link.", Risk.Handoff,
-        listOf("url"), { string("url", "https://… or any deep link") }) { a ->
-        ToolOutcome(if (start(Intent(Intent.ACTION_VIEW, Uri.parse(a.s("url"))))) "Opened." else "Nothing can open that link.")
+    val openUrl = tool("open_url", "Opening link", "Hand http, https, mailto, tel, geo, or sms to another app. Other schemes are refused.", Risk.Handoff,
+        listOf("url"), { string("url", "https://…, mailto, tel, geo, or sms") }) { a ->
+        when (val link = classifyLink(a.s("url").orEmpty(), required = true)) {
+            is LinkRequest.Rejected -> ToolOutcome(link.message)
+            LinkRequest.None -> ToolOutcome("That isn't a link I can hand off. Nothing was opened.")
+            is LinkRequest.Handoff -> ToolOutcome(linkResult(link.kind, start(Intent(Intent.ACTION_VIEW, Uri.parse(link.uri)))))
+        }
     }
 
     /** Tier 2: what apps themselves expose — launcher shortcuts (per-contact chats, "Scan QR", "Navigate home", …). */
@@ -271,59 +376,87 @@ class DeviceTools(
             string("app", "Optional: only this app's actions")
         }) { a ->
         ToolTiers.lookedAtAppActions()
+        val goal = a.s("goal").orEmpty()
         val app = a.s("app")?.let(catalog::resolve)
-        val found = if (app != null) {
-            val ranked = catalog.shortcutsForGoal("${a.s("goal").orEmpty()} ${app.label}", 12).filter { it.app.key == app.key }
-            (ranked + catalog.shortcutsFor(app)).distinctBy { it.key }.take(8)
-        } else catalog.shortcutsForGoal(a.s("goal").orEmpty())
-        ToolOutcome(
-            if (found.isEmpty()) "No app actions match. Next: an intent tool or deep link (open_url), else operate_phone."
-            else "App actions (run with run_app_action id):\n" + found.joinToString("\n") { "- id=${it.key} · ${it.app.label}: ${it.label}" }
-        )
+        if (goal.isBlank() && app == null) return@tool ToolOutcome("Say an app or a goal. I didn't open one.")
+        val pool = catalog.listedActions().let { all ->
+            if (app == null) all else all.filter { it.shownLabel == app.label && it.appLabel == app.matchName }
+        }
+        if (goal.isBlank()) {
+            val listed = pool.filter { it.enabled }.take(8)
+            return@tool ToolOutcome(describeAppShortcuts(app?.label ?: "That app", listed))
+        }
+        ToolOutcome(describeActions(matchActions(goal, pool)))
     }
 
     val runAppAction = tool("run_app_action", "Opening shortcut",
-        "Run an app action found by find_app_actions (opens that app straight at the right screen). If more is needed " +
-            "there (e.g. typing the message), operate_phone continues from that screen in just a few steps.",
+        "Open one runnable shortcut from find_app_actions. A turned-off shortcut or one that leaves its app is not opened. " +
+            "Opening the screen does not mean the task inside it is finished.",
         Risk.Handoff, listOf("id"), { string("id", "id from find_app_actions") }) { a ->
-        val sc = a.s("id")?.let(catalog::shortcutByKey) ?: return@tool ToolOutcome("Unknown action id — call find_app_actions first.")
-        val declared = declaredShortcutPackage(sc.info)
-        if (!shortcutDestinationVerified(sc.app.pkg, declared)) {
-            return@tool ToolOutcome("Not opened: that action's destination is $declared, not ${sc.app.pkg}.")
+        val sc = a.s("id")?.let(catalog::shortcutByKey) ?: return@tool ToolOutcome("Unknown action. I didn't open anything.")
+        val action = ListedAction(
+            id = sc.key,
+            label = sc.label,
+            appLabel = sc.app.matchName,
+            shownLabel = sc.app.label,
+            enabled = sc.info.isEnabled,
+            destinationVerified = shortcutDestinationVerified(sc.app.pkg, declaredShortcutPackage(sc.info)),
+        )
+        if (!action.enabled || !action.destinationVerified) return@tool ToolOutcome(actionResult(action, launched = false))
+        val launched = withContext(Dispatchers.Main) { catalog.launchShortcut(sc) }
+        ToolOutcome(actionResult(action, launched))
+    }
+
+    val navigate = tool("navigate", "Opening maps", "Hand a place to a maps app. navigate asks for a route and does not fall back to a pin. show opens a pin and does not start navigation.", Risk.Handoff,
+        listOf("destination"), {
+            string("destination", "Place or address")
+            string("mode", "navigate or show", listOf("navigate", "show"))
+        }) { a ->
+        val place = cleanPlace(a.s("destination").orEmpty())
+            ?: return@tool ToolOutcome("There's no place in that. I didn't open a map.")
+        val kind = when (a.s("mode")) {
+            null, "navigate" -> PlaceKind.Navigate
+            "show" -> PlaceKind.Show
+            else -> return@tool ToolOutcome("I don't know how to open that place. I didn't open a map.")
         }
-        ToolOutcome(if (withContext(Dispatchers.Main) { catalog.launchShortcut(sc) }) "Opened ${sc.app.label}: ${sc.label}." else "Couldn't run that action.")
+        val encoded = Uri.encode(place)
+        val launch = when (kind) {
+            PlaceKind.Navigate -> if (start(Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=$encoded")))) PlaceLaunch.Navigation else PlaceLaunch.None
+            PlaceKind.Show -> if (start(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=$encoded")))) PlaceLaunch.Pin else PlaceLaunch.None
+        }
+        ToolOutcome(placeResult(place, kind, launch))
     }
 
-    val navigate = tool("navigate", "Starting navigation", "Start navigation or show a place on the map.", Risk.Handoff,
-        listOf("destination"), { string("destination", "Place or address") }) { a ->
-        val d = Uri.encode(a.s("destination").orEmpty())
-        val ok = start(Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=$d"))) ||
-            start(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=$d")))
-        ToolOutcome(if (ok) "Navigation started." else "No maps app found.")
-    }
-
-    val findContact = tool("find_contact", "Looking up contacts", "Find phone numbers for a contact by name.",
+    val findContact = tool("find_contact", "Looking up contacts", "Find phone numbers for a contact by name. Does not call. Several matches must be asked about, not picked.",
         required = listOf("name"), params = { string("name", "Contact name, partial ok") }) { a ->
+        val name = a.s("name").orEmpty()
+        if (name.isBlank()) return@tool ToolOutcome("Tell me who to look up. I didn't search every contact.")
         if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
             return@tool ToolOutcome(
                 "Contacts permission is not granted. A button to grant it is now shown to the user; ask them to tap it and retry.",
                 permissionCard("📇", "Let me see your contacts", "So I can call and text people by name.", Manifest.permission.READ_CONTACTS),
             )
         }
-        val rows = withContext(Dispatchers.IO) { queryContacts(a.s("name").orEmpty()) }
-        ToolOutcome(if (rows.isEmpty()) "No contact matches '${a.s("name")}'." else rows.joinToString("\n") { "${it.first}: ${it.second}" })
+        val rows = withContext(Dispatchers.IO) { contactRows(name) }
+        ToolOutcome(describeContactLookup(name, rows))
     }
 
-    val dial = tool("call", "Calling", "Place a phone call right away (find_contact first if you have a name).", Risk.Act,
+    val dial = tool("call", "Calling", "Place a phone call, or open the dialer when Morphy cannot place it. A failed call is not rewritten into the dialer.", Risk.Act,
         listOf("number"), { string("number", "Phone number") }) { a ->
-        val tel = Uri.parse("tel:" + Uri.encode(a.s("number")))
-        if (has(Manifest.permission.CALL_PHONE)) {
-            ToolOutcome(if (start(Intent(Intent.ACTION_CALL, tel))) "Calling ${a.s("number")} now." else "Couldn't place the call.")
-        } else {
-            // Without the permission, still get them there: the dialer with the number ready, plus a one-tap fix.
-            start(Intent(Intent.ACTION_DIAL, tel))
-            ToolOutcome("Opened the dialer with the number (Morphy can't place calls itself yet). A card asks to allow direct calls.",
-                permissionCard("📞", "Call directly next time?", "Allow Morphy to place calls so a call happens the moment you ask.", Manifest.permission.CALL_PHONE))
+        when (val number = parseDialNumber(a.s("number"))) {
+            is DialRequest.Rejected -> ToolOutcome(number.message)
+            is DialRequest.Number -> {
+                val tel = Uri.parse("tel:" + Uri.encode(number.shown))
+                if (has(Manifest.permission.CALL_PHONE)) {
+                    ToolOutcome(dialResult(number.shown, DialRoute.Call, start(Intent(Intent.ACTION_CALL, tel))))
+                } else {
+                    val launched = start(Intent(Intent.ACTION_DIAL, tel))
+                    ToolOutcome(
+                        dialResult(number.shown, DialRoute.Dialer, launched),
+                        permissionCard("📞", "Call directly next time?", "Allow Morphy to place calls so a call happens the moment you ask.", Manifest.permission.CALL_PHONE),
+                    )
+                }
+            }
         }
     }
 
@@ -331,30 +464,43 @@ class DeviceTools(
      * "call mom" without a model: the best contact match, called directly. Local fast path only (not given to the agent,
      * which does find_contact + call and can ask when a name is ambiguous).
      */
-    val callContact = tool("call_contact", "Calling", "Call a contact by name.", Risk.Act,
+    val callContact = tool("call_contact", "Calling", "Call one exact contact. Several people or numbers are asked about and not called.", Risk.Act,
         listOf("name"), { string("name", "Contact name") }) { a ->
         val name = a.s("name").orEmpty()
+        if (name.isBlank()) return@tool ToolOutcome("Tell me who to call. I didn't call anyone.")
         if (!has(Manifest.permission.READ_CONTACTS)) return@tool ToolOutcome("Contacts permission is not granted.",
             permissionCard("📇", "Let me see your contacts", "So I can call and text people by name.", Manifest.permission.READ_CONTACTS))
-        val rows = withContext(Dispatchers.IO) { queryContacts(name) }
-        val pick = rows.firstOrNull { it.first.equals(name, ignoreCase = true) } ?: rows.firstOrNull()
-            ?: return@tool ToolOutcome("No contact called “$name”.")
-        dial.run(JsonObject(mapOf("number" to JsonPrimitive(pick.second)))).let { ToolOutcome("Calling ${pick.first}…", it.surface) }
+        val rows = withContext(Dispatchers.IO) { contactRows(name, checkAll = true) }
+        when (val choice = chooseCall(name, rows)) {
+            is CallChoice.Refuse -> ToolOutcome(choice.message)
+            is CallChoice.Ask -> ToolOutcome(choice.message, contactChooser(choice.rows))
+            is CallChoice.Place -> {
+                val number = parseDialNumber(choice.number)
+                if (number is DialRequest.Rejected) return@tool ToolOutcome("That number for ${choice.name} isn't one I can dial. I didn't call.")
+                val out = dial.run(JsonObject(mapOf("number" to JsonPrimitive((number as DialRequest.Number).shown))))
+                ToolOutcome(out.result, out.surface)
+            }
+        }
     }
 
     /** Sends an SMS from the default SIM, no review step (compose_message is the review-first version). */
-    val sendSms = tool("send_sms", "Sending SMS", "Send an SMS right away from the default SIM. Use compose_message instead " +
-        "if the user wants to review it first.", Risk.Act, listOf("to", "text"), {
+    val sendSms = tool("send_sms", "Sending SMS", "Hand an SMS to the phone from the default SIM. Delivery is not confirmed. Use compose_message when the user wants to review it first.",
+        Risk.Act, listOf("to", "text"), {
         string("to", "Phone number"); string("text", "Message body")
     }) { a ->
+        val to = when (val parsed = smsAddress(a.s("to"))) {
+            is DialRequest.Rejected -> return@tool ToolOutcome(parsed.message)
+            is DialRequest.Number -> parsed.shown
+        }
+        val text = a.s("text")?.trim().orEmpty()
+        if (text.isEmpty()) return@tool ToolOutcome("The text is empty, so I didn't send it.")
         if (!has(Manifest.permission.SEND_SMS)) return@tool ToolOutcome("Morphy can't send SMS yet; a card asks the user to allow it.",
             permissionCard("✉️", "Let me send texts", "Allow Morphy to send SMS so messages go out the moment you ask.", Manifest.permission.SEND_SMS))
-        val to = a.s("to").orEmpty(); val text = a.s("text").orEmpty()
-        if (to.isBlank() || text.isBlank()) return@tool ToolOutcome("Error: 'to' and 'text' are required")
-        runCatching {
+        val accepted = runCatching {
             val smsManager = context.getSystemService(android.telephony.SmsManager::class.java)
             smsManager.sendMultipartTextMessage(to, null, smsManager.divideMessage(text), null, null)
-        }.fold({ ToolOutcome("Sent SMS to $to.") }, { ToolOutcome("Couldn't send the SMS: ${it.message}") })
+        }.isSuccess
+        ToolOutcome(smsResult(to, accepted))
     }
 
     /** Recent texts, by sender and/or words. Written by others: untrusted. */
@@ -369,7 +515,7 @@ class DeviceTools(
         val from = a.s("from")?.trim().orEmpty()
         // A name becomes the contact's numbers; senders like "AX-HDFCBK" match as text.
         val numbers = if (from.isNotEmpty() && from.none { it.isDigit() } && has(Manifest.permission.READ_CONTACTS))
-            withContext(Dispatchers.IO) { queryContacts(from) }.map { it.second.filter(Char::isDigit).takeLast(10) } else emptyList()
+            withContext(Dispatchers.IO) { queryContacts(from) }.map { it.number.filter(Char::isDigit).takeLast(10) } else emptyList()
         val words = a.s("contains")?.lowercase()?.split(' ')?.filter { it.isNotBlank() }.orEmpty()
         val limit = ((a["limit"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 8).coerceIn(1, 25)
         val rows = withContext(Dispatchers.IO) {
@@ -397,43 +543,51 @@ class DeviceTools(
         ToolOutcome(if (ok) "Message drafted; the user will review and send it." else "No messaging app.")
     }
 
-    val calendar = tool("add_event", "Adding to calendar", "Draft a calendar event for the user to confirm.", Risk.Handoff,
+    val calendar = tool("add_event", "Adding to calendar", "Draft a calendar event for the user to save. A missing end is one hour and says so. An end that isn't later is refused.", Risk.Handoff,
         listOf("title", "start"), {
             string("title", "Event title")
             string("start", "Local start time, ISO like 2026-11-21T18:30")
             string("end", "Local end time, optional")
             string("location", "Optional")
         }) { a ->
-        fun millis(s: String?) = s?.let {
-            runCatching { LocalDateTime.parse(it.take(16), DateTimeFormatter.ISO_LOCAL_DATE_TIME).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() }.getOrNull()
+        fun millis(s: String) = runCatching {
+            LocalDateTime.parse(s.take(16), DateTimeFormatter.ISO_LOCAL_DATE_TIME).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        }.getOrNull()
+        val startRaw = a.s("start")
+        val begin = startRaw?.let(::millis)
+        if (startRaw != null && begin == null) return@tool ToolOutcome("I couldn't read the start time, so I didn't draft an event.")
+        val endRaw = a.s("end")
+        val end = if (endRaw == null) null else millis(endRaw) ?: return@tool ToolOutcome("I couldn't read the end time, so I didn't draft an event.")
+        when (val draft = draftEvent(a.s("title")?.trim(), begin, end)) {
+            is EventDraft.Rejected -> ToolOutcome(draft.message)
+            is EventDraft.Ready -> {
+                val ok = start(Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
+                    .putExtra(CalendarContract.Events.TITLE, a.s("title")?.trim())
+                    .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, draft.startMillis)
+                    .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, draft.endMillis)
+                    .apply { a.s("location")?.let { putExtra(CalendarContract.Events.EVENT_LOCATION, it) } })
+                ToolOutcome(eventResult(ok, draft.assumedEnd))
+            }
         }
-        val begin = millis(a.s("start")) ?: return@tool ToolOutcome("Error: couldn't read start time; use 2026-11-21T18:30.")
-        val end = millis(a.s("end")) ?: (begin + 3_600_000)
-        val ok = start(Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
-            .putExtra(CalendarContract.Events.TITLE, a.s("title"))
-            .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, begin)
-            .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, end)
-            .apply { a.s("location")?.let { putExtra(CalendarContract.Events.EVENT_LOCATION, it) } })
-        ToolOutcome(if (ok) "Event drafted in the calendar app for the user to save." else "No calendar app.")
     }
 
-    val settingsPanel = tool("open_settings", "Opening settings", "Open a quick settings panel or settings page.", Risk.Handoff,
+    val settingsPanel = tool("open_settings", "Opening settings", "Open one known settings page. Morphy does not change the setting. An unknown page is not replaced with a different one.", Risk.Handoff,
         listOf("panel"), {
-            string("panel", "Which", listOf("wifi", "internet", "bluetooth", "volume", "nfc", "display", "battery", "notifications", "dnd", "apps"))
+            string("panel", "Which page", listOf(
+                "wifi", "internet", "bluetooth", "volume", "nfc", "display", "battery", "notifications", "dnd", "apps",
+                "airplane", "sound", "location", "storage", "hotspot", "battery_saver", "data_usage", "settings",
+            ))
+            string("change", "on or off when the user asked to change it. Morphy still only opens the page.", listOf("on", "off"))
         }) { a ->
-        val action = when (a.s("panel")) {
-            "wifi" -> Settings.Panel.ACTION_WIFI
-            "internet" -> Settings.Panel.ACTION_INTERNET_CONNECTIVITY
-            "volume" -> Settings.Panel.ACTION_VOLUME
-            "nfc" -> Settings.Panel.ACTION_NFC
-            "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
-            "display" -> Settings.ACTION_DISPLAY_SETTINGS
-            "battery" -> Intent.ACTION_POWER_USAGE_SUMMARY
-            "notifications" -> Settings.ACTION_ALL_APPS_NOTIFICATION_SETTINGS
-            "dnd" -> "android.settings.ZEN_MODE_SETTINGS"
-            else -> Settings.ACTION_APPLICATION_SETTINGS
+        val change = a.s("change")
+        if (change != null && change != "on" && change != "off") {
+            return@tool ToolOutcome("I didn't change that, and I didn't open a page.")
         }
-        ToolOutcome(if (start(Intent(action))) "Opened ${a.s("panel")} settings." else "Couldn't open that.")
+        when (val request = resolveSettingsPanel(a.s("panel"))) {
+            is SettingsRequest.Rejected -> ToolOutcome(request.message)
+            SettingsRequest.None -> ToolOutcome("Say which settings page. I didn't open one.")
+            is SettingsRequest.Open -> ToolOutcome(settingsResult(request.page.label, change, start(Intent(request.page.action))))
+        }
     }
 
     val notifications = tool("get_notifications", "Reading notifications", "Read the notifications currently in the shade.", untrusted = true) {
@@ -483,7 +637,7 @@ class DeviceTools(
     val shareScoutDrop = scoutDrop.tool
 
     val all: List<Tool> = listOf(
-        openApp, findApps, appUsage, findAppActions, runAppAction, timer, alarm, flashlight, volume, media, playMedia, status, webSearch, openUrl, navigate,
+        openApp, findApps, appUsage, findAppActions, runAppAction, timer, showClock, alarm, flashlight, volume, ringer, media, playMedia, status, webSearch, openUrl, navigate,
         findContact, dial, sendSms, readSms, sms, shareScoutDrop, calendar, settingsPanel, notifications, remember,
     )
 
@@ -498,26 +652,54 @@ class DeviceTools(
         ),
     )
 
-    private fun queryContacts(name: String): List<Pair<String, String>> {
-        val out = mutableListOf<Pair<String, String>>()
+    private data class FoundContact(val name: String, val number: String, val phonetic: Boolean)
+
+    private fun contactRows(spoken: String, checkAll: Boolean = false): List<ContactRow> =
+        queryContacts(spoken, checkAll).map { ContactRow(it.name, it.number, contactMatch(spoken, it.name, it.phonetic)) }
+
+    private fun contactChooser(rows: List<ContactRow>): Surface {
+        val buttons = rows.take(6).mapNotNull { row ->
+            val number = parseDialNumber(row.number)
+            if (number !is DialRequest.Number) return@mapNotNull null
+            ButtonSpec(
+                "${row.name} · ${number.shown}",
+                Action.RunTool("call", buildJsonObject { put("number", number.shown) }.toString()),
+                ButtonStyle.Tonal,
+            )
+        }
+        val blocks = listOf(Block.Text("I didn't call. Pick a number if you want one.")) +
+            if (buttons.isEmpty()) emptyList() else listOf(Block.Buttons(buttons))
+        return Surface(title = "Which contact?", blocks = blocks)
+    }
+
+    private fun queryContacts(name: String, checkAll: Boolean = false): List<FoundContact> {
+        if (name.isBlank()) return emptyList()
+        val out = mutableListOf<FoundContact>()
+        val column = ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
         context.contentResolver.query(
             ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?", arrayOf("%$name%"),
+            arrayOf(column, ContactsContract.CommonDataKinds.Phone.NUMBER),
+            "$column LIKE ? ESCAPE '\\'", arrayOf(contactLikeNeedle(name)),
             "${ContactsContract.CommonDataKinds.Phone.STARRED} DESC",
         )?.use { c ->
-            while (c.moveToNext() && out.size < 6) out += c.getString(0) to c.getString(1)
+            // A capped chooser must never hide a second destination from automatic dialing.
+            while (c.moveToNext() && (checkAll || out.size < 6)) {
+                val who = c.getString(0) ?: continue
+                val number = c.getString(1) ?: continue
+                out += FoundContact(who, number, phonetic = false)
+            }
         }
-        if (out.isNotEmpty()) return out.distinct()
-        // Nothing spelled that way: match by sound ("Poorab" → Purab, "Snehaa" → Sneha), best first.
+        if (out.isNotEmpty()) return out.distinctBy { it.name to it.number }
+        // Nothing spelled that way: match by sound ("Poorab" → Purab). Those stay partial and are not dialed on their own.
         val all = mutableListOf<Pair<String, String>>()
         context.contentResolver.query(
             ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+            arrayOf(column, ContactsContract.CommonDataKinds.Phone.NUMBER),
             null, null, null,
         )?.use { c -> while (c.moveToNext()) all += (c.getString(0) ?: continue) to (c.getString(1) ?: continue) }
         return all.map { it to bhupendra.morphy.core.text.NameMatch.score(name, it.first) }
-            .filter { it.second >= 0.6 }.sortedByDescending { it.second }.map { it.first }.distinct().take(6)
+            .filter { it.second >= 0.6 }.sortedByDescending { it.second }
+            .map { FoundContact(it.first.first, it.first.second, phonetic = true) }.distinctBy { it.name to it.number }.take(6)
     }
 
     fun batteryPercent(): Int = context.getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
@@ -539,26 +721,100 @@ class DeviceTools(
         }
     }
 
-    fun statusText(): String {
-        val cm = context.getSystemService(ConnectivityManager::class.java)
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
-        val net = when {
-            caps == null -> "offline"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile data"
-            else -> "online"
+    fun statusText(): String = answerPhone(PhoneQuestion.Overview, snapshot())
+
+    private fun alarmOutcome(decision: AlarmRequest.Set, label: String?): ToolOutcome {
+        val before = runCatching { nextAlarmLocal() }
+        val launched = start(Intent(AlarmClock.ACTION_SET_ALARM)
+            .putExtra(AlarmClock.EXTRA_HOUR, decision.hour).putExtra(AlarmClock.EXTRA_MINUTES, decision.minute)
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            .apply { label?.let { putExtra(AlarmClock.EXTRA_MESSAGE, it) } })
+        val after = runCatching { nextAlarmLocal() }
+        val report = if (launched && (before.isFailure || after.isFailure)) {
+            ClockReport.Unconfirmed("I asked the clock to set ${formatWhen(decision.at)}. I couldn't read Android's next alarm, so it isn't confirmed.")
+        } else {
+            reportAlarm(decision.at, launched, before.getOrNull(), after.getOrNull())
         }
-        val media = audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        return buildString {
-            appendLine("Time: ${LocalDateTime.now().format(DateTimeFormatter.ofPattern("EEEE d MMMM, HH:mm"))}")
-            appendLine("Battery: ${batteryPercent()}%${if (isCharging()) " (charging)" else ""}")
-            appendLine("Network: $net")
-            appendLine("Media volume: $media%")
-            appendLine("Ringer: ${when (audio.ringerMode) { AudioManager.RINGER_MODE_SILENT -> "silent"; AudioManager.RINGER_MODE_VIBRATE -> "vibrate"; else -> "normal" }}")
-            appendLine("Flashlight: ${if (torchOn) "on" else "off"}")
-            append("Next alarm: ${nextAlarm() ?: "none"}")
+        return when (report) {
+            is ClockReport.Failed -> ToolOutcome(report.message)
+            is ClockReport.Unconfirmed -> ToolOutcome(report.message, card("⏰", "Alarm not confirmed", Block.Text(report.message)))
+            is ClockReport.Verified -> {
+                catalog.habits.recordAlarm(decision.hour, decision.minute)
+                val t = formatWhen(decision.at)
+                ToolOutcome(report.message, card("⏰", "Alarm set", Block.Metric(t, label ?: "Wake up"), tone = Tone.Secondary))
+            }
         }
     }
+
+    private fun snapshot(): PhoneSnapshot {
+        val battery = runCatching { readableBattery(batteryPercent()) }.getOrNull()
+        val charging = runCatching { isCharging() }.getOrNull()
+        var network: String? = null
+        var networkKnown = false
+        runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: error("no network service")
+            val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+            network = when {
+                caps == null -> "offline"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile data"
+                else -> "online"
+            }
+            networkKnown = true
+        }
+        val max = runCatching { audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
+        val volume = if (max == null || max <= 0) null else runCatching {
+            volumePercent(audio.getStreamVolume(AudioManager.STREAM_MUSIC), max)
+        }.getOrNull()
+        val alarm = runCatching { nextAlarm() }
+        val storage = runCatching {
+            val stat = StatFs(Environment.getDataDirectory().path)
+            storageBytes(stat.availableBytes, stat.totalBytes)
+        }.getOrNull()
+        val flash = runCatching { flashCameraId() }
+        return PhoneSnapshot(
+            timeText = formatPhoneTime(LocalDateTime.now()),
+            batteryPercent = battery,
+            charging = charging,
+            network = network,
+            networkKnown = networkKnown,
+            mediaVolumePercent = volume,
+            ringer = readRinger()?.let { ringerWord(it) },
+            flashlight = when {
+                flash.isFailure -> FlashlightReading.Unknown
+                flash.getOrNull() == null -> FlashlightReading.Absent
+                torchKnown -> FlashlightReading.On(torchOn)
+                else -> FlashlightReading.Unknown
+            },
+            alarmText = alarm.getOrNull(),
+            alarmKnown = alarm.isSuccess,
+            storageFreeBytes = storage?.first,
+            storageTotalBytes = storage?.second,
+        )
+    }
+
+    private fun flashCameraId(): String? = camera.cameraIdList.firstOrNull {
+        camera.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+    }
+
+    private fun readRinger(): Ringer? = when (audio.ringerMode) {
+        AudioManager.RINGER_MODE_SILENT -> Ringer.Silent
+        AudioManager.RINGER_MODE_VIBRATE -> Ringer.Vibrate
+        AudioManager.RINGER_MODE_NORMAL -> Ringer.Normal
+        else -> null
+    }
+
+    private fun ringerCode(mode: Ringer): Int = when (mode) {
+        Ringer.Silent -> AudioManager.RINGER_MODE_SILENT
+        Ringer.Vibrate -> AudioManager.RINGER_MODE_VIBRATE
+        Ringer.Normal -> AudioManager.RINGER_MODE_NORMAL
+    }
+
+    private fun nextAlarmLocal(): LocalDateTime? = nextAlarmAt()?.let {
+        java.time.Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDateTime()
+    }
+
+    private fun ringerWord(mode: Ringer): String = bhupendra.morphy.core.intents.ringerWord(mode)
 
     private fun minutesAgo(t: Long): String {
         val m = (System.currentTimeMillis() - t) / 60_000

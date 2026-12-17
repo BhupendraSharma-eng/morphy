@@ -123,6 +123,14 @@ class HandsFreePolicyTest {
         assertEquals(HandsFreeCall.OffHook, HandsFreeDeviceSignals.call(HandsFreeMode.InCommunication))
         assertEquals(HandsFreeCall.Ringing, HandsFreeDeviceSignals.call(HandsFreeMode.Ringtone))
         assertEquals(HandsFreeCall.Idle, HandsFreeDeviceSignals.call(HandsFreeMode.Normal))
+        assertEquals(HandsFreeCall.Idle, HandsFreeDeviceSignals.telephonyState(0))
+        assertEquals(HandsFreeCall.Ringing, HandsFreeDeviceSignals.telephonyState(1))
+        assertEquals(HandsFreeCall.OffHook, HandsFreeDeviceSignals.telephonyState(2))
+        assertEquals(HandsFreeCall.Idle, HandsFreeDeviceSignals.telephonyState(9))
+        assertEquals(HandsFreeCall.OffHook, HandsFreeDeviceSignals.combinedCall(HandsFreeMode.InCall, null))
+        assertEquals(HandsFreeCall.Ringing, HandsFreeDeviceSignals.combinedCall(HandsFreeMode.Normal, 1))
+        assertEquals(HandsFreeCall.Idle, HandsFreeDeviceSignals.combinedCall(HandsFreeMode.Normal, null))
+        assertEquals(HandsFreeCall.OffHook, HandsFreeDeviceSignals.combinedCall(HandsFreeMode.InCommunication, 0))
     }
 
     @Test fun `release abandons our audio and does not touch the global route`() {
@@ -167,6 +175,11 @@ class HandsFreePolicyTest {
         val gate = HandsFreeSessionGate()
         val gen = gate.tryStart()!!
         assertNull(gate.tryStart())
+        assertFalse(gate.isForegroundMarked(gen))
+        assertEquals(MicClaim.Closed, gate.claimMic(gen))
+        assertEquals(0, gate.micOpenCount())
+        assertTrue(gate.markForeground(gen))
+        assertTrue(gate.isForegroundMarked(gen))
         assertEquals(MicClaim.Opened, gate.claimMic(gen))
         assertEquals(MicClaim.AlreadyHeld, gate.claimMic(gen))
         assertEquals(Reconnect.KeepExistingMic, gate.onReconnect(gen))
@@ -180,6 +193,8 @@ class HandsFreePolicyTest {
         assertTrue(ran)
         assertTrue(gate.beginStop(gen))
         assertFalse(gate.beginStop(gen))
+        assertFalse(gate.markForeground(gen))
+        assertFalse(gate.isForegroundMarked(gen))
         assertFalse(gate.acceptCallback(gen))
         ran = false
         assertFalse(gate.dispatch(gen) { ran = true })
@@ -188,6 +203,8 @@ class HandsFreePolicyTest {
         assertEquals(ListenerClaim.Closed, gate.acquireListener(gen, ListenerSlot.Screenshot))
         assertEquals(Reconnect.Abort, gate.onReconnect(gen))
         val next = gate.tryStart()!!
+        assertEquals(MicClaim.Closed, gate.claimMic(next))
+        assertTrue(gate.markForeground(next))
         assertEquals(MicClaim.Busy, gate.claimMic(next))
         assertEquals(1, gate.micHolders())
         assertTrue(gate.releaseMic(gen))
@@ -196,6 +213,33 @@ class HandsFreePolicyTest {
         assertEquals(1, gate.micHolders())
         assertEquals(1, gate.peakConcurrentMics())
         assertEquals(2, gate.micOpenCount())
+    }
+
+    @Test fun `a lock or a call closes capture and a missing foreground service never opens it`() {
+        assertEquals(HandsFreeReaction.Continue, HandsFreeGuardPolicy.onKeyguard(false))
+        assertEquals(HandsFreeReaction.Stop, HandsFreeGuardPolicy.onKeyguard(true))
+        assertTrue(HandsFreeGuardPolicy.captureAllowed(HandsFreeMode.Normal))
+        for (mode in HandsFreeMode.entries) {
+            if (mode == HandsFreeMode.Normal) continue
+            assertFalse(mode.name, HandsFreeGuardPolicy.captureAllowed(mode))
+        }
+        assertEquals(MicPermit.AwaitForeground, micPermit(false, false, HandsFreeCall.Idle, HandsFreeMode.Normal))
+        assertEquals(MicPermit.Open, micPermit(true, false, HandsFreeCall.Idle, HandsFreeMode.Normal))
+        assertEquals(DenyCode.KeyguardLocked, (micPermit(true, true, HandsFreeCall.Idle, HandsFreeMode.Normal) as MicPermit.Stop).code)
+        assertEquals(DenyCode.PhoneCall, (micPermit(true, false, HandsFreeCall.Ringing, HandsFreeMode.Normal) as MicPermit.Stop).code)
+        assertEquals(DenyCode.PhoneCall, (micPermit(true, false, HandsFreeCall.Idle, HandsFreeMode.InCall) as MicPermit.Stop).code)
+        assertEquals(DenyCode.AudioBusy, (micPermit(true, false, HandsFreeCall.Idle, HandsFreeMode.Other) as MicPermit.Stop).code)
+        assertEquals(DenyCode.KeyguardLocked, sessionInterrupt(true, HandsFreeCall.OffHook, HandsFreeMode.InCall))
+        assertNull(sessionInterrupt(false, HandsFreeCall.Idle, HandsFreeMode.Normal))
+    }
+
+    @Test fun `offline keeps typing and does not open hands-free`() {
+        val decision = deny(ready(online = false, micGranted = false))
+        assertEquals(DenyCode.Offline, decision.code)
+        assertEquals(HandsFreeStartPolicy.MSG_OFFLINE, decision.message)
+        assertTrue(decision.message.contains("type"))
+        assertEquals(DenyCode.MissingApiKey, deny(ready(hasApiKey = false, online = false)).code)
+        assertEquals(HandsFreeStartDecision.Allow, HandsFreeStartPolicy.decide(ready(online = true)))
     }
 
     @Test fun `stop of a session that never started does nothing`() {
@@ -258,8 +302,9 @@ class HandsFreePolicyTest {
         micGranted: Boolean = true,
         overBudget: Boolean = false,
         budgetCapUsd: Double = 0.0,
+        online: Boolean = true,
     ) = HandsFreeStartFacts(
-        trigger, keyguardLocked, call, mode, aiEnabled, hasApiKey, micGranted, overBudget, budgetCapUsd,
+        trigger, keyguardLocked, call, mode, aiEnabled, hasApiKey, micGranted, overBudget, budgetCapUsd, online,
     )
 
     private class RecordingPort(private val grant: Boolean = true) : HandsFreeAudioPort {

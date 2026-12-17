@@ -203,6 +203,61 @@ class AssistantVoiceTest {
         assertFalse(microphoneForegroundServiceAllowed(ProcessImportance.PERCEPTIBLE + 1, sessionVisible = true))
         assertFalse(microphoneForegroundServiceAllowed(400, sessionVisible = true))
     }
+
+    @Test fun `offline and a missing foreground service keep the typed path`() {
+        assertEquals(BlockReason.Offline, blockReason(ready(online = false, mic = false)))
+        assertEquals(BlockReason.GoogleKeyMissing, blockReason(ready(key = false, online = false)))
+        assertEquals(HandsFreeStartPolicy.MSG_OFFLINE, guidance(BlockReason.Offline).message)
+        assertTrue(guidance(BlockReason.Offline).actions.isEmpty())
+        assertTrue(guidance(BlockReason.Offline).message.contains("type"))
+        assertEquals(HandsFreeStartPolicy.MSG_FOREGROUND, guidance(BlockReason.ForegroundServiceRestricted).message)
+        val model = assistantVoiceModel(HandsFreePhase.Off, awaitingMic = false, textBusy = false)
+        assertTrue(model.acceptTypedSend)
+        assertTrue(model.dictationEnabled)
+    }
+
+    @Test fun `typed submit stays on the phone when the cloud cannot run`() {
+        assertEquals(TypedSubmit.Ignore, typedSubmit(textBlank = true, handledOnDevice = false, aiEnabled = true, hasProvider = true, online = true))
+        assertEquals(TypedSubmit.Local, typedSubmit(false, handledOnDevice = true, aiEnabled = false, hasProvider = false, online = false))
+        assertEquals(TypedSubmit.AiDisabled, typedSubmit(false, false, aiEnabled = false, hasProvider = true, online = false))
+        assertEquals(TypedSubmit.ProviderMissing, typedSubmit(false, false, aiEnabled = true, hasProvider = false, online = true))
+        assertEquals(TypedSubmit.OfflineFallback, typedSubmit(false, false, aiEnabled = true, hasProvider = true, online = false))
+        assertEquals(TypedSubmit.Cloud, typedSubmit(false, false, aiEnabled = true, hasProvider = true, online = true))
+        assertTrue(TypedFallback.AI_OFF.contains("type"))
+        assertTrue(TypedFallback.HANDS_FREE_OWNS_TURN.contains("draft"))
+        assertTrue(TypedFallback.NO_RECOGNIZER.contains("type"))
+    }
+
+    @Test fun `dictation does not open the mic for hands-free, lock, call, or offline`() {
+        assertEquals(DictationDecision.Start, decideDictation(false, true, HandsFreeCall.Idle, HandsFreeMode.Normal, true, true))
+        assertEquals(DictationDecision.BusyWithHandsFree, decideDictation(true, true, HandsFreeCall.Idle, HandsFreeMode.Normal, true, true))
+        val locked = decideDictation(false, false, HandsFreeCall.Idle, HandsFreeMode.Normal, true, true)
+        assertEquals(HandsFreeStartPolicy.MSG_KEYGUARD, (locked as DictationDecision.KeepTyping).guidance.message)
+        val calling = decideDictation(false, true, HandsFreeCall.Ringing, HandsFreeMode.Normal, true, true)
+        assertEquals(HandsFreeStartPolicy.MSG_CALL, (calling as DictationDecision.KeepTyping).guidance.message)
+        val offline = decideDictation(false, true, HandsFreeCall.Idle, HandsFreeMode.Normal, false, true)
+        assertEquals(HandsFreeStartPolicy.MSG_OFFLINE, (offline as DictationDecision.KeepTyping).guidance.message)
+        val missing = decideDictation(false, true, HandsFreeCall.Idle, HandsFreeMode.Normal, true, false)
+        assertEquals(TypedFallback.NO_RECOGNIZER, (missing as DictationDecision.KeepTyping).guidance.message)
+        val busy = decideDictation(false, true, HandsFreeCall.Idle, HandsFreeMode.Other, true, true)
+        assertEquals(HandsFreeStartPolicy.MSG_AUDIO, (busy as DictationDecision.KeepTyping).guidance.message)
+    }
+
+    @Test fun `a late recognition callback cannot start the next attempt`() {
+        val fence = CallbackFence()
+        assertFalse(fence.accept(0))
+        val first = fence.open()
+        assertTrue(fence.accept(first))
+        val second = fence.open()
+        assertFalse(fence.accept(first))
+        assertTrue(fence.accept(second))
+        fence.seal()
+        assertFalse(fence.accept(second))
+        assertFalse(fence.accept(first))
+        val third = fence.open()
+        assertTrue(fence.accept(third))
+        assertFalse(fence.accept(second))
+    }
 }
 
 private fun ready(
@@ -219,6 +274,7 @@ private fun ready(
     userGesture: Boolean = true,
     call: HandsFreeCall = HandsFreeCall.Idle,
     audioMode: HandsFreeMode = HandsFreeMode.Normal,
+    online: Boolean = true,
 ) = HandsFreeFacts(
     phase = phase,
     assistantRoleHeld = roleHeld,
@@ -235,4 +291,5 @@ private fun ready(
     dictationListening = listening,
     dictationDraft = draft,
     textBusy = false,
+    online = online,
 )

@@ -30,7 +30,15 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import bhupendra.morphy.MainActivity
 import bhupendra.morphy.MorphyApp
 import bhupendra.morphy.agent.Busy
+import bhupendra.morphy.assistantvoice.decideAssistantDictation
+import bhupendra.morphy.core.assistantvoice.CallbackFence
+import bhupendra.morphy.core.assistantvoice.DictationDecision
+import bhupendra.morphy.core.assistantvoice.TypedFallback
+import bhupendra.morphy.core.assistantvoice.TypedSubmit
+import bhupendra.morphy.core.assistantvoice.typedSubmit
+import bhupendra.morphy.core.handsfree.HandsFreeStartPolicy
 import bhupendra.morphy.core.surface.Action
+import bhupendra.morphy.device.Network
 import bhupendra.morphy.data.CanvasItem
 import bhupendra.morphy.device.NotificationFeed
 import bhupendra.morphy.device.PendingIntents
@@ -71,6 +79,7 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
 
     val graph = (context.applicationContext as MorphyApp).graph
     private val voice = Voice(context)
+    private val dictation = CallbackFence()
     private var scope: CoroutineScope? = null
 
     // ---- Panel state --------------------------------------------------------------------------------
@@ -135,8 +144,16 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
         AssistBridge.lastScreen = null
     }
 
-    fun releaseDictation() {
-        voice.stop(); listening = false; voiceLevel = 0f
+    fun releaseDictation() = consumeDictation()
+
+    /** Drops a recognizer result that arrives after hide, stop, or a newer attempt. */
+    private fun consumeDictation() {
+        synchronized(dictation) {
+            dictation.seal()
+            voice.stop()
+            listening = false
+            voiceLevel = 0f
+        }
     }
 
     override fun onHide() {
@@ -150,7 +167,7 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
     }
 
     override fun onDestroy() {
-        voice.stop()
+        consumeDictation()
         scope?.cancel()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         viewModelStore.clear()
@@ -188,50 +205,115 @@ class AssistantSession(context: Context) : VoiceInteractionSession(context),
     fun submit(raw: String = input, spoken: Boolean = false) {
         val text = raw.trim()
         if (text.isEmpty()) return
-        input = ""
-        voice.stop(); listening = false
-
         val speak = if (spoken && graph.settings.state.value.speakReplies) ({ said: String -> graph.speech.speak(said) }) else null
+        val local = graph.local.match(text)
+        if (local == null && graph.live.active) {
+            consumeDictation()
+            input = text
+            graph.canvas.add(CanvasItem.Notice(TypedFallback.HANDS_FREE_OWNS_TURN, error = false))
+            return
+        }
+        consumeDictation()
+        input = ""
+
         if (graph.runtime.offerDemo(text, speak) { graph.conversations.beforeAsk() }) return
 
-        graph.local.match(text)?.let { m ->
+        if (local != null) {
             scope?.launch {
-                val out = m.tool.run(m.args)
-                if (m.tool.spec.name == "open_app") hide()
+                val out = local.tool.run(local.args)
+                if (local.tool.spec.name == "open_app") hide()
                 else graph.canvas.add(out.surface?.let { CanvasItem.Card(it) } ?: CanvasItem.Notice(out.result, error = false))
             }
             return
         }
-        val provider = graph.settings.state.value.provider() ?: run {
-            graph.canvas.add(CanvasItem.Notice(
+        val settings = graph.settings.state.value
+        val provider = settings.provider()
+        val online = runCatching { Network.online(context) }.getOrDefault(false)
+        when (typedSubmit(
+            textBlank = false,
+            handledOnDevice = false,
+            aiEnabled = settings.aiEnabled,
+            hasProvider = provider != null,
+            online = online,
+        )) {
+            TypedSubmit.Ignore, TypedSubmit.Local -> Unit
+            TypedSubmit.Cloud -> {
+                val screen = screenText
+                val brain = provider ?: return
+                scope?.launch { graph.conversations.beforeAsk(); graph.runtime.ask(text, brain, screen) }
+                    ?: graph.runtime.ask(text, brain, screen)
+            }
+            TypedSubmit.OfflineFallback -> showTypedFallback(text, HandsFreeStartPolicy.MSG_OFFLINE)
+            TypedSubmit.AiDisabled -> showTypedFallback(text, TypedFallback.AI_OFF, settings = true)
+            TypedSubmit.ProviderMissing -> graph.canvas.add(CanvasItem.Notice(
                 "Connect an AI in Morphy's settings first. A demo return deadline still works on this phone.",
                 error = true, action = "Settings" to Action.OpenSettings,
             ))
-            return
         }
-        val screen = screenText
-        scope?.launch { graph.conversations.beforeAsk(); graph.runtime.ask(text, provider, screen) }
-            ?: graph.runtime.ask(text, provider, screen)
+    }
+
+    private fun showTypedFallback(text: String, message: String, settings: Boolean = false) {
+        graph.canvas.add(CanvasItem.UserEcho(text))
+        graph.canvas.add(CanvasItem.Notice(
+            message,
+            error = false,
+            action = if (settings) "Settings" to Action.OpenSettings else null,
+        ))
     }
 
     fun stop() = graph.runtime.cancel()
 
-    fun toggleMic() = if (listening) voice.finish() else startListening()
+    fun toggleMic() {
+        if (listening) {
+            voice.finish()
+            return
+        }
+        when (val decision = decideAssistantDictation(context, this, voice.available)) {
+            DictationDecision.Start -> startListening()
+            DictationDecision.BusyWithHandsFree -> Unit
+            is DictationDecision.KeepTyping ->
+                graph.canvas.add(CanvasItem.Notice(decision.guidance.message, error = false))
+        }
+    }
 
     private fun startListening() {
-        if (graph.live.active || !voice.available) return
+        val token = synchronized(dictation) { dictation.open() }
         listening = true
         voice.start(object : Voice.Listener {
-            override fun onPartial(text: String) { input = text }
-            override fun onLevel(level: Float) { voiceLevel = level }
-            override fun onFinal(text: String) { listening = false; voiceLevel = 0f; if (text.isNotBlank()) submit(text, spoken = true) }
+            override fun onPartial(text: String) {
+                synchronized(dictation) { if (dictation.accept(token)) input = text }
+            }
+            override fun onLevel(level: Float) {
+                synchronized(dictation) { if (dictation.accept(token)) voiceLevel = level }
+            }
+            override fun onFinal(text: String) {
+                val deliver = synchronized(dictation) {
+                    if (!dictation.accept(token)) return@synchronized false
+                    dictation.seal()
+                    listening = false
+                    voiceLevel = 0f
+                    text.isNotBlank()
+                }
+                if (deliver) submit(text, spoken = true)
+            }
             override fun onError(message: String) {
-                listening = false
-                voiceLevel = 0f
-                val notice = if (input.isNotBlank()) "Voice input stopped. Review your draft before sending." else message
-                if (notice.isNotBlank()) graph.canvas.add(CanvasItem.Notice(notice, error = false))
+                val notice = synchronized(dictation) {
+                    if (!dictation.accept(token)) return@synchronized null
+                    dictation.seal()
+                    listening = false
+                    voiceLevel = 0f
+                    if (input.isNotBlank()) "Voice input stopped. Review your draft before sending." else message
+                }
+                if (!notice.isNullOrBlank()) graph.canvas.add(CanvasItem.Notice(notice, error = false))
             }
         })
+        // Hide or a newer attempt can seal this token while start() is opening the recognizer.
+        val keep = synchronized(dictation) { dictation.accept(token) }
+        if (!keep) {
+            voice.stop()
+            listening = false
+            voiceLevel = 0f
+        }
     }
 
     fun perform(action: Action) {

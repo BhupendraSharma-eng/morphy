@@ -30,6 +30,7 @@ enum class BlockReason {
     GoogleKeyMissing,
     MicrophoneMissing,
     OverBudget,
+    Offline,
     ForegroundServiceRestricted,
     DictationDraft,
     DictationBusy,
@@ -58,11 +59,13 @@ data class HandsFreeFacts(
     val call: HandsFreeCall = HandsFreeCall.Idle,
     val audioMode: HandsFreeMode = HandsFreeMode.Normal,
     val budgetCapUsd: Double = 0.0,
-    /** Process state allows a microphone foreground service. The live client swallows a denied start and would still open the mic. */
+    /** Process state allows a microphone foreground service. The recorder stays closed until that service is promoted. */
     val foregroundServiceAllowed: Boolean,
     val dictationListening: Boolean,
     val dictationDraft: String,
     val textBusy: Boolean,
+    /** False when the phone has no validated network. Hands-free stays off and typing still works. */
+    val online: Boolean = true,
 )
 
 sealed interface HandsFreeDecision {
@@ -135,6 +138,7 @@ private fun HandsFreeFacts.toStartFacts() = HandsFreeStartFacts(
     micGranted = microphoneGranted,
     overBudget = !withinBudget,
     budgetCapUsd = budgetCapUsd,
+    online = online,
 )
 
 private fun DenyCode.toBlockReason(): BlockReason = when (this) {
@@ -146,6 +150,7 @@ private fun DenyCode.toBlockReason(): BlockReason = when (this) {
     DenyCode.MissingApiKey -> BlockReason.GoogleKeyMissing
     DenyCode.MissingMic -> BlockReason.MicrophoneMissing
     DenyCode.OverBudget -> BlockReason.OverBudget
+    DenyCode.Offline -> BlockReason.Offline
 }
 
 fun decideHandsFree(facts: HandsFreeFacts, intent: HandsFreeIntent): HandsFreeDecision = when (intent) {
@@ -189,8 +194,9 @@ fun guidance(reason: BlockReason, assistantRoleAvailable: Boolean = true, budget
         HandsFreeStartPolicy.budgetMessage(budgetCapUsd),
         listOf(GuidanceAction.Settings),
     )
+    BlockReason.Offline -> VoiceGuidance(HandsFreeStartPolicy.MSG_OFFLINE)
     BlockReason.ForegroundServiceRestricted -> VoiceGuidance(
-        "Hands-free can't keep the microphone from this screen. Open Morphy and start it there.",
+        HandsFreeStartPolicy.MSG_FOREGROUND,
         listOf(GuidanceAction.OpenMorphy),
     )
     BlockReason.DictationDraft -> VoiceGuidance("Send or clear what you dictated, then start hands-free.")

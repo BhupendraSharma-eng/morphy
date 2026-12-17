@@ -1,6 +1,7 @@
 package bhupendra.morphy.agent
 
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -17,6 +18,7 @@ import bhupendra.morphy.AppGraph
 import bhupendra.morphy.MorphyApp
 import bhupendra.morphy.core.agent.Risk
 import bhupendra.morphy.core.handsfree.CaptureSource
+import bhupendra.morphy.core.handsfree.DenyCode
 import bhupendra.morphy.core.handsfree.HandsFreeActionPolicy
 import bhupendra.morphy.core.handsfree.HandsFreeAudioPolicy
 import bhupendra.morphy.core.handsfree.HandsFreeGuardPolicy
@@ -31,6 +33,9 @@ import bhupendra.morphy.core.handsfree.HandsFreeTrigger
 import bhupendra.morphy.core.handsfree.ListenerClaim
 import bhupendra.morphy.core.handsfree.ListenerSlot
 import bhupendra.morphy.core.handsfree.MicClaim
+import bhupendra.morphy.core.handsfree.MicPermit
+import bhupendra.morphy.core.handsfree.micPermit
+import bhupendra.morphy.core.handsfree.sessionInterrupt
 import bhupendra.morphy.core.handsfree.PlaybackAct
 import bhupendra.morphy.core.handsfree.Reconnect
 import bhupendra.morphy.core.handsfree.StopStep
@@ -43,6 +48,7 @@ import bhupendra.morphy.handsfree.EngageResult
 import bhupendra.morphy.handsfree.HandsFreeAudioHost
 import bhupendra.morphy.handsfree.HandsFreeNotifications
 import bhupendra.morphy.handsfree.HandsFreeProbe
+import bhupendra.morphy.device.Network
 import bhupendra.morphy.handsfree.HandsFreeStopSignal
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -61,6 +67,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -71,9 +78,10 @@ import java.util.concurrent.locks.ReentrantLock
  * is added to the text agent's history so typing afterwards continues the same thread. The operator runs as a
  * background (non-blocking) tool: Morphy keeps talking with you while it works in other apps, then tells you how it went.
  *
- * It starts only when you ask, with the phone unlocked and no call in progress. There is no wake word. Stop, a
- * minute of silence, a phone call, or another app taking audio ends it. The microphone is opened once for that
- * generation; a reconnect reuses it, and anything that arrives after stop is ignored.
+ * It starts only when you ask, with the phone unlocked, online, and no call in progress. There is no wake word.
+ * Stop, a minute of silence, the lock screen, a phone call, or another app taking audio ends it. The microphone
+ * stays closed until this generation's foreground service is promoted; a denial or a timeout never opens it.
+ * A reconnect reuses the one recorder, and anything that arrives after stop is ignored.
  *
  * Audio stays on the assistant stream. The session does not change the global mode or the communication device,
  * so Dolby and the current Bluetooth route (A2DP or otherwise) are left as they were. Replies are 24 kHz;
@@ -98,6 +106,8 @@ class LiveSession(private val graph: AppGraph) {
     private var startedAt = 0L
 
     private val lifecycle = ReentrantLock()
+    /** True only while [start] is inside engage, so that stop is reported by the returned string. */
+    private val reportGuardToCaller = AtomicBoolean(false)
     private val gate = HandsFreeSessionGate()
     private val probe = HandsFreeProbe(graph.app)
     private val audio = graph.app.getSystemService(AudioManager::class.java)
@@ -106,13 +116,27 @@ class LiveSession(private val graph: AppGraph) {
     private var scope: CoroutineScope? = null
     @Volatile private var generation = 0
     private var foregroundReady: CompletableDeferred<Unit>? = null
+    private var keyguardListener: KeyguardManager.KeyguardLockedStateListener? = null
 
     internal fun isCurrent(gen: Int) = gate.isOpen(gen)
 
+    /** Arms the microphone for [gen]. A late or stale promotion does not complete the waiter. */
     internal fun foregroundStarted(gen: Int) {
         lifecycle.lock()
         try {
-            if (gate.isOpen(gen)) foregroundReady?.complete(Unit)
+            if (!gate.markForeground(gen)) return
+            val ready = foregroundReady ?: return
+            if (!ready.isCompleted) ready.complete(Unit)
+        } finally {
+            lifecycle.unlock()
+        }
+    }
+
+    /** The service could not enter the microphone foreground. The recorder is still closed. */
+    internal fun foregroundDenied(gen: Int) {
+        lifecycle.lock()
+        try {
+            if (gate.isOpen(gen)) stop(HandsFreeStartPolicy.MSG_FOREGROUND)
         } finally {
             lifecycle.unlock()
         }
@@ -160,6 +184,7 @@ class LiveSession(private val graph: AppGraph) {
                 micGranted = graph.app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
                 overBudget = HandsFreeStartPolicy.overBudget(cap, graph.liveUsage.month.value.usd),
                 budgetCapUsd = cap,
+                online = runCatching { Network.online(graph.app) }.getOrDefault(false),
             )
             when (val decision = HandsFreeStartPolicy.decide(facts)) {
                 is HandsFreeStartDecision.Deny -> return decision.message
@@ -193,16 +218,26 @@ class LiveSession(private val graph: AppGraph) {
         scope?.cancel()
         val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         scope = sc
+        sc.launch { interruptWatch(gen) }
         graph.speech.stop()
         graph.runtime.cancel()
-        when (audioHost.engage(gen, ::onGuard)) {
+        watchKeyguard(gen)?.let { return it }
+        reportGuardToCaller.set(true)
+        val engaged = try {
+            audioHost.engage(gen, ::onGuard)
+        } finally {
+            reportGuardToCaller.set(false)
+        }
+        when (engaged) {
             EngageResult.FocusDenied -> {
                 stop()
                 return HandsFreeStartPolicy.MSG_AUDIO
             }
             EngageResult.StoppedByGuard -> {
                 if (gate.isOpen(gen)) stop()
-                return HandsFreeStartPolicy.MSG_CALL
+                val mode = probe.mode()
+                return if (HandsFreeGuardPolicy.onMode(mode) == HandsFreeReaction.Stop) interruptionMessage()
+                    else HandsFreeStartPolicy.MSG_CALL
             }
             EngageResult.Granted -> Unit
         }
@@ -212,17 +247,29 @@ class LiveSession(private val graph: AppGraph) {
         val service = Intent(graph.app, LiveService::class.java).putExtra(LiveService.GENERATION, gen)
         if (runCatching { graph.app.startForegroundService(service) }.getOrNull() == null) {
             stop()
-            return "Android couldn't start hands-free. Open Morphy and try again."
+            return HandsFreeStartPolicy.MSG_FOREGROUND
         }
-        // Android accepts a start request before enforcing foreground microphone access.
+        // The platform can accept the start and still refuse microphone foreground later.
+        // The recorder is launched only after [foregroundStarted] marks this generation.
         sc.launch {
             val promoted = kotlinx.coroutines.withTimeoutOrNull(5000L) { ready.await() }
             lifecycle.lock()
             try {
                 if (!gate.isOpen(gen)) return@launch
-                if (promoted == null) {
-                    stop()
+                if (promoted == null || !gate.isForegroundMarked(gen)) {
+                    stop(HandsFreeStartPolicy.MSG_FOREGROUND)
                     return@launch
+                }
+                when (val permit = micPermit(true, probe.keyguardLocked(), probe.call(), probe.mode())) {
+                    MicPermit.Open -> Unit
+                    MicPermit.AwaitForeground -> {
+                        stop(HandsFreeStartPolicy.MSG_FOREGROUND)
+                        return@launch
+                    }
+                    is MicPermit.Stop -> {
+                        stop(HandsFreeStartPolicy.message(permit.code))
+                        return@launch
+                    }
                 }
                 startedAt = System.currentTimeMillis()
                 lastActivity = startedAt
@@ -237,7 +284,7 @@ class LiveSession(private val graph: AppGraph) {
         return null
     }
 
-    fun stop() {
+    fun stop(announce: String? = null) {
         val closed: GeminiLive?
         val stopped: Boolean
         lifecycle.lock()
@@ -249,6 +296,7 @@ class LiveSession(private val graph: AppGraph) {
             lifecycle.unlock()
         }
         if (!stopped) return
+        if (announce != null) postNotice(announce)
         closed?.close()
         runCatching { graph.app.stopService(Intent(graph.app, LiveService::class.java)) }
     }
@@ -259,7 +307,10 @@ class LiveSession(private val graph: AppGraph) {
      */
     private fun stopBody(gen: Int): Pair<GeminiLive?, Boolean> {
         if (!gate.beginStop(gen)) return null to false
+        unwatchKeyguard()
+        val pendingForeground = foregroundReady
         foregroundReady = null
+        if (pendingForeground?.isCompleted == false) pendingForeground.cancel()
         _state.value = State.Off
         _caption.value = ""
         _level.value = 0f
@@ -302,11 +353,48 @@ class LiveSession(private val graph: AppGraph) {
         return socket to true
     }
 
+    private fun postNotice(text: String) {
+        graph.scope.launch(Dispatchers.Main) { notice(text) }
+    }
+
+    /** Registers the lock listener. Returns a reason when the phone is already locked; the caller shows it. */
+    private fun watchKeyguard(gen: Int): String? {
+        if (!gate.isOpen(gen)) return HandsFreeStartPolicy.MSG_KEYGUARD
+        val kg = graph.app.getSystemService(KeyguardManager::class.java)
+        if (kg == null || kg.isKeyguardLocked || kg.isDeviceLocked) {
+            stop()
+            return HandsFreeStartPolicy.MSG_KEYGUARD
+        }
+        val listener = KeyguardManager.KeyguardLockedStateListener { locked ->
+            if (locked) stop(HandsFreeStartPolicy.MSG_KEYGUARD)
+        }
+        keyguardListener = listener
+        val armed = runCatching {
+            kg.addKeyguardLockedStateListener(graph.app.mainExecutor, listener)
+            true
+        }.getOrDefault(false)
+        if (!armed) keyguardListener = null
+        return null
+    }
+
+    private fun unwatchKeyguard() {
+        val listener = keyguardListener ?: return
+        keyguardListener = null
+        val kg = graph.app.getSystemService(KeyguardManager::class.java) ?: return
+        runCatching { kg.removeKeyguardLockedStateListener(listener) }
+    }
+
+    private fun interruptionMessage(): String {
+        val code = sessionInterrupt(probe.keyguardLocked(), probe.call(), probe.mode())
+        return HandsFreeStartPolicy.message(code ?: DenyCode.AudioBusy)
+    }
+
     private fun onGuard(reaction: HandsFreeReaction) {
         val gen = generation
         if (!gate.acceptCallback(gen)) return
         if (reaction == HandsFreeReaction.Stop) {
-            stop()
+            // During start(), the caller shows the returned string. A later lock, call, or route change announces here.
+            stop(if (reportGuardToCaller.get()) null else interruptionMessage())
             return
         }
         when (HandsFreeGuardPolicy.playbackFor(reaction)) {
@@ -319,6 +407,7 @@ class LiveSession(private val graph: AppGraph) {
 
     /** Focus lost for a moment: drop what was queued and stop sending audio until it comes back. */
     private fun holdPlayback() {
+        if (!gate.acceptCallback(generation)) return
         playbackHeld = true
         captureMuted = HandsFreeGuardPolicy.captureFor(HandsFreeReaction.InterruptPlayback) == bhupendra.morphy.core.handsfree.CaptureAct.Muted
         _level.value = 0f
@@ -363,7 +452,9 @@ class LiveSession(private val graph: AppGraph) {
                 live = g
                 if (gate.acquireListener(gen, ListenerSlot.Screenshot) == ListenerClaim.Opened) {
                     shotToken = gen
-                    graph.lookAtScreen.onScreenshot = { jpeg -> gate.dispatch(gen) { g.sendImage(jpeg) } }
+                    graph.lookAtScreen.onScreenshot = { jpeg ->
+                        if (gate.acceptCallback(gen)) g.sendImage(jpeg)
+                    }
                 }
             }
             val exposed = HandsFreeActionPolicy.exposedNames()
@@ -385,8 +476,8 @@ class LiveSession(private val graph: AppGraph) {
                             playback.trySend(ev.pcm)
                             lastActivity = System.currentTimeMillis()
                         }
-                        is LiveEvent.Heard -> onHeard(ev.text)
-                        is LiveEvent.Said -> onSaid(ev.text)
+                        is LiveEvent.Heard -> onHeard(gen, ev.text)
+                        is LiveEvent.Said -> onSaid(gen, ev.text)
                         is LiveEvent.ToolCalls -> ev.calls.forEach { call -> scope?.launch { if (gate.acceptCallback(gen)) runTool(g, gen, call) } }
                         is LiveEvent.ToolsCancelled -> running.removeAll(ev.ids.toSet())
                         LiveEvent.Interrupted -> bargeIn()
@@ -489,6 +580,7 @@ class LiveSession(private val graph: AppGraph) {
                     "their answer.")
                 return
             }
+            if (!gate.acceptCallback(gen)) return
             execute(tool, args)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -625,24 +717,28 @@ class LiveSession(private val graph: AppGraph) {
     @Volatile private var heardAt: Long? = null
     @Volatile private var replyLatency: Long? = null
 
-    private fun onHeard(t: String) {
+    private fun onHeard(gen: Int, t: String) {
+        if (!gate.acceptCallback(gen)) return
         lastActivity = System.currentTimeMillis()
         heardAt = lastActivity
         heard.append(t)
         val text = heard.toString().trim().ifEmpty { return }
         _caption.value = text
         scope?.launch(Dispatchers.Main) {
+            if (!gate.acceptCallback(gen)) return@launch
             val k = heardKey ?: UUID.randomUUID().toString().also { heardKey = it; post(CanvasItem.UserEcho(text, it)); return@launch }
             replace(k, CanvasItem.UserEcho(text, k))
         }
     }
 
-    private fun onSaid(t: String) {
+    private fun onSaid(gen: Int, t: String) {
+        if (!gate.acceptCallback(gen)) return
         lastActivity = System.currentTimeMillis()
         said.append(t)
         val text = said.toString().trim().ifEmpty { return }
         _caption.value = text
         scope?.launch(Dispatchers.Main) {
+            if (!gate.acceptCallback(gen)) return@launch
             val k = saidKey ?: UUID.randomUUID().toString().also { saidKey = it; post(CanvasItem.Reply(text, streaming = true, key = it)); return@launch }
             replace(k, CanvasItem.Reply(text, streaming = true, key = k))
         }
@@ -709,7 +805,10 @@ class LiveSession(private val graph: AppGraph) {
             when (gate.claimMic(gen)) {
                 MicClaim.Opened -> { claimed = true; break }
                 MicClaim.AlreadyHeld -> return
-                MicClaim.Closed -> return
+                MicClaim.Closed -> {
+                    if (gate.isOpen(gen)) stop(HandsFreeStartPolicy.MSG_FOREGROUND)
+                    return
+                }
                 MicClaim.Busy -> {
                     if (++waits > 50) {
                         if (gate.isOpen(gen)) stop()
@@ -804,6 +903,17 @@ class LiveSession(private val graph: AppGraph) {
         }
     }
 
+    /** Lock, a call, or a route change ends the session even if a listener is missed. */
+    private suspend fun interruptWatch(gen: Int) {
+        while (currentCoroutineContext().isActive && gate.isOpen(gen)) {
+            delay(1_000)
+            if (!gate.acceptCallback(gen)) return
+            val code = sessionInterrupt(probe.keyguardLocked(), probe.call(), probe.mode()) ?: continue
+            stop(HandsFreeStartPolicy.message(code))
+            return
+        }
+    }
+
     /** A minute with nobody talking and nothing running: end the session (the mic shouldn't stream into a quiet room). */
     private suspend fun idleWatch(gen: Int) {
         while (currentCoroutineContext().isActive && gate.isOpen(gen)) {
@@ -886,22 +996,45 @@ class LiveService : Service() {
             return START_NOT_STICKY
         }
         val gen = intent?.getIntExtra(GENERATION, -1) ?: -1
-        if (!graph.live.isCurrent(gen)) {
-            if (!graph.live.active) stopSelf(startId)
+        // A restarted or stray command has no generation. It must not arm a session or open the mic.
+        if (intent == null || gen == -1) {
+            val shown = promoteMicrophoneForeground()
+            if (!graph.live.active) {
+                if (shown) runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                stopSelf(startId)
+            }
             return START_NOT_STICKY
         }
-        runCatching {
-            startForeground(
-                HandsFreeNotifications.ID,
-                HandsFreeNotifications.build(this),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-            )
-            graph.live.foregroundStarted(gen)
-        }.onFailure {
-            android.util.Log.w("MorphyLive", "foreground start failed: ${it.message}")
-            graph.live.stop()
+        val current = graph.live.isCurrent(gen)
+        val promoted = promoteMicrophoneForeground()
+        if (!promoted) {
+            if (current) graph.live.foregroundDenied(gen)
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
+        if (!current) {
+            // The foreground contract is satisfied. A stale command still must not mark the microphone open.
+            if (!graph.live.active) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                stopSelf(startId)
+            }
+            return START_NOT_STICKY
+        }
+        graph.live.foregroundStarted(gen)
         return START_NOT_STICKY
+    }
+
+    /** Enters the microphone foreground. Failure leaves the recorder closed; the caller decides whether to stop. */
+    private fun promoteMicrophoneForeground(): Boolean = runCatching {
+        startForeground(
+            HandsFreeNotifications.ID,
+            HandsFreeNotifications.build(this),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+        )
+        true
+    }.getOrElse {
+        android.util.Log.w("MorphyLive", "foreground start failed: ${it.message}")
+        false
     }
 
     companion object {

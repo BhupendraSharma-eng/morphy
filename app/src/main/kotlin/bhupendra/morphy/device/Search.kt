@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.ContactsContract
 import android.provider.Settings
+import bhupendra.morphy.core.intents.escapeLike
 import bhupendra.morphy.core.intents.keepForeignShortcut
 
 /** One row in the instant-search panel. */
@@ -95,6 +96,8 @@ class UniversalSearch(private val context: Context, private val catalog: AppCata
     private fun contacts(q: String): List<Hit.Contact> {
         val out = LinkedHashMap<Long, Hit.Contact>()
         runCatching {
+            val needle = escapeLike(q)
+            val name = ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
             context.contentResolver.query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                 arrayOf(
@@ -102,8 +105,8 @@ class UniversalSearch(private val context: Context, private val catalog: AppCata
                     ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
                     ContactsContract.CommonDataKinds.Phone.NUMBER,
                 ),
-                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ? OR ${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-                arrayOf("$q%", "% $q%"),
+                "$name LIKE ? ESCAPE '\\' OR $name LIKE ? ESCAPE '\\'",
+                arrayOf("$needle%", "% $needle%"),
                 "${ContactsContract.CommonDataKinds.Phone.STARRED} DESC",
             )?.use { c ->
                 while (c.moveToNext() && out.size < 40) {
@@ -131,8 +134,8 @@ class UniversalSearch(private val context: Context, private val catalog: AppCata
             is Hit.Contact -> Intent(Intent.ACTION_VIEW, ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, hit.id))
             is Hit.Setting -> Intent(hit.action)
         }
+        // A settings row that fails stays closed. Opening All settings would be a different page.
         runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-            .onFailure { if (hit is Hit.Setting) runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }
     }
 
     /** Calls straight away when Morphy may place calls; otherwise the dialer with the number ready. */

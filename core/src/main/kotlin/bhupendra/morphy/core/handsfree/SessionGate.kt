@@ -4,8 +4,9 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * One hands-free generation. Stop invalidates the token so late socket, focus, and screenshot
- * callbacks do nothing. Reconnect keeps the microphone that generation already opened. A new
- * generation cannot open a second recorder until the first has released it.
+ * callbacks do nothing. The microphone cannot be claimed until [markForeground] for this generation,
+ * so a denied or abandoned foreground service never opens it. Reconnect keeps the microphone that
+ * generation already opened. A new generation cannot open a second recorder until the first has released it.
  */
 enum class ListenerSlot { Focus, Mode, Screenshot }
 
@@ -45,6 +46,7 @@ class HandsFreeSessionGate {
     private val micPeak = AtomicInteger(0)
     private val listenerOwner = Array(ListenerSlot.entries.size) { AtomicInteger(0) }
     private val listenerOpens = Array(ListenerSlot.entries.size) { AtomicInteger(0) }
+    private val foreground = AtomicInteger(0)
 
     fun tryStart(): Int? {
         if (!phase.compareAndSet(OFF, RUNNING)) return null
@@ -70,12 +72,22 @@ class HandsFreeSessionGate {
         if (token == 0) return false
         if (!generation.compareAndSet(token, token + 1)) return false
         phase.set(OFF)
+        if (foreground.get() == token) foreground.compareAndSet(token, 0)
         ListenerSlot.entries.forEach { releaseListener(token, it) }
         return true
     }
 
+    /** The microphone foreground service for [token] is up. False after stop, so a late promotion cannot arm the mic. */
+    fun markForeground(token: Int): Boolean {
+        if (!isOpen(token)) return false
+        foreground.set(token)
+        return isOpen(token)
+    }
+
+    fun isForegroundMarked(token: Int): Boolean = isOpen(token) && foreground.get() == token
+
     fun claimMic(token: Int): MicClaim {
-        if (!isOpen(token)) return MicClaim.Closed
+        if (!isForegroundMarked(token)) return MicClaim.Closed
         while (true) {
             val owner = micOwner.get()
             if (owner == token) return MicClaim.AlreadyHeld

@@ -29,6 +29,7 @@ enum class DenyCode {
     MissingApiKey,
     MissingMic,
     OverBudget,
+    Offline,
 }
 
 data class HandsFreeStartFacts(
@@ -41,6 +42,8 @@ data class HandsFreeStartFacts(
     val micGranted: Boolean,
     val overBudget: Boolean,
     val budgetCapUsd: Double = 0.0,
+    /** False when the phone has no validated network. Typing stays available; the microphone stays closed. */
+    val online: Boolean = true,
 )
 
 sealed interface HandsFreeStartDecision {
@@ -56,6 +59,8 @@ object HandsFreeStartPolicy {
     const val MSG_AI_OFF = "AI is off — turn it on in Settings for hands-free."
     const val MSG_NO_KEY = "Add your Google AI key in Settings → Voice for hands-free."
     const val MSG_MIC = "mic"
+    const val MSG_OFFLINE = "You're offline. You can still type."
+    const val MSG_FOREGROUND = "Hands-free can't keep the microphone from this screen. Open Morphy and start it there."
 
     fun overBudget(capUsd: Double, spentUsd: Double): Boolean = capUsd > 0 && spentUsd >= capUsd
 
@@ -72,6 +77,7 @@ object HandsFreeStartPolicy {
             facts.mode != HandsFreeMode.Normal -> DenyCode.AudioBusy
             !facts.aiEnabled -> DenyCode.AiDisabled
             !facts.hasApiKey -> DenyCode.MissingApiKey
+            !facts.online -> DenyCode.Offline
             !facts.micGranted -> DenyCode.MissingMic
             facts.overBudget -> DenyCode.OverBudget
             else -> null
@@ -88,5 +94,6 @@ object HandsFreeStartPolicy {
         DenyCode.MissingApiKey -> MSG_NO_KEY
         DenyCode.MissingMic -> MSG_MIC
         DenyCode.OverBudget -> budgetMessage(budgetCapUsd)
+        DenyCode.Offline -> MSG_OFFLINE
     }
 }

@@ -28,10 +28,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import bhupendra.morphy.core.intents.AppHit
 import bhupendra.morphy.core.intents.LabeledApp
+import bhupendra.morphy.core.intents.ListedAction
 import bhupendra.morphy.core.intents.distinguishingLabels
 import bhupendra.morphy.core.intents.keepForeignShortcut
+import bhupendra.morphy.core.intents.matchActions
 import bhupendra.morphy.core.intents.preferredId
 import bhupendra.morphy.core.intents.rankApps
+import bhupendra.morphy.core.operator.shortcutDestinationVerified
+import bhupendra.morphy.operator.declaredShortcutPackage
 
 data class AppEntry(
     val label: String,
@@ -217,22 +221,23 @@ class AppCatalog(private val context: Context, private val scope: CoroutineScope
     }
 
     /**
-     * App actions relevant to a free-text goal ("send Mom the photos on WhatsApp"): shortcuts of apps the goal names,
-     * ranked by how many of the goal's words appear in the shortcut's label. Used by find_app_actions and to check
-     * for a faster route before operator mode.
+     * Shortcuts whose labels share the goal's words. Naming an app does not include that app's
+     * unrelated shortcuts. Launch counts do not break a tie.
      */
     fun shortcutsForGoal(goal: String, limit: Int = 8): List<ShortcutEntry> {
-        val g = normalize(goal)
-        val words = g.split(' ').filter { it.length >= 3 }.toSet()
-        if (words.isEmpty()) return emptyList()
-        val namedApps = _apps.value.filter { a -> a.norm.let { it.length >= 3 && (g.contains(it) || g.contains(normalize(a.label))) } }.map { it.key }.toSet()
-        return _shortcuts.value.mapNotNull { s ->
-            val labelWords = s.norm.split(' ').filter { it.length >= 3 }
-            val hits = labelWords.count { w -> words.any { it == w || (w.length >= 4 && it.startsWith(w)) || (it.length >= 4 && w.startsWith(it)) } }
-            val score = hits * 2 + (if (s.app.key in namedApps) 1 else 0)
-            if (hits == 0 && s.app.key !in namedApps) null else s to score
-        }.sortedWith(compareByDescending<Pair<ShortcutEntry, Int>> { it.second }.thenByDescending { launches(it.first.app) })
-            .take(limit).map { it.first }
+        val byId = _shortcuts.value.associateBy { it.key }
+        return matchActions(goal, listedActions(), limit).mapNotNull { byId[it.id] }
+    }
+
+    fun listedActions(): List<ListedAction> = _shortcuts.value.map { shortcut ->
+        ListedAction(
+            id = shortcut.key,
+            label = shortcut.label,
+            appLabel = shortcut.app.matchName,
+            shownLabel = shortcut.app.label,
+            enabled = shortcut.info.isEnabled,
+            destinationVerified = shortcutDestinationVerified(shortcut.app.pkg, declaredShortcutPackage(shortcut.info)),
+        )
     }
 
     fun shortcutByKey(key: String): ShortcutEntry? = _shortcuts.value.firstOrNull { it.key == key }

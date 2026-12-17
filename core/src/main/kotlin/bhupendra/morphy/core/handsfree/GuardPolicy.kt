@@ -53,6 +53,13 @@ object HandsFreeGuardPolicy {
         HandsFreeCall.Ringing, HandsFreeCall.OffHook -> HandsFreeReaction.Stop
     }
 
+    /** Locking the phone ends the session. Hands-free does not dismiss the keyguard or keep the mic. */
+    fun onKeyguard(locked: Boolean): HandsFreeReaction =
+        if (locked) HandsFreeReaction.Stop else HandsFreeReaction.Continue
+
+    /** Capture is allowed only on the normal media route, so a call's mode is left alone. */
+    fun captureAllowed(mode: HandsFreeMode): Boolean = mode == HandsFreeMode.Normal
+
     fun onFocus(focus: HandsFreeFocus, mode: HandsFreeMode): HandsFreeReaction {
         if (onMode(mode) == HandsFreeReaction.Stop) return HandsFreeReaction.Stop
         return when (focus) {
@@ -75,6 +82,37 @@ object HandsFreeGuardPolicy {
         HandsFreeReaction.InterruptPlayback, HandsFreeReaction.Stop -> CaptureAct.Muted
         else -> CaptureAct.Open
     }
+}
+
+/**
+ * Why a running session must drop the microphone. Null when the route is still ours.
+ * Lock and an active call win over a merely unusual mode.
+ */
+fun sessionInterrupt(keyguardLocked: Boolean, call: HandsFreeCall, mode: HandsFreeMode): DenyCode? = when {
+    HandsFreeGuardPolicy.onKeyguard(keyguardLocked) == HandsFreeReaction.Stop -> DenyCode.KeyguardLocked
+    call != HandsFreeCall.Idle -> DenyCode.PhoneCall
+    HandsFreeGuardPolicy.onMode(mode) == HandsFreeReaction.Stop && mode != HandsFreeMode.Other -> DenyCode.PhoneCall
+    !HandsFreeGuardPolicy.captureAllowed(mode) -> DenyCode.AudioBusy
+    else -> null
+}
+
+sealed interface MicPermit {
+    /** The foreground service has not been promoted. The recorder must stay closed. */
+    data object AwaitForeground : MicPermit
+    data object Open : MicPermit
+    data class Stop(val code: DenyCode) : MicPermit
+}
+
+/** The recorder opens only after this generation's microphone foreground service is up, and only while the route is free. */
+fun micPermit(
+    foregroundPromoted: Boolean,
+    keyguardLocked: Boolean,
+    call: HandsFreeCall,
+    mode: HandsFreeMode,
+): MicPermit {
+    if (!foregroundPromoted) return MicPermit.AwaitForeground
+    val interrupt = sessionInterrupt(keyguardLocked, call, mode) ?: return MicPermit.Open
+    return MicPermit.Stop(interrupt)
 }
 
 /**
@@ -103,5 +141,22 @@ object HandsFreeDeviceSignals {
         HandsFreeMode.Ringtone, HandsFreeMode.CallScreening -> HandsFreeCall.Ringing
         HandsFreeMode.InCall, HandsFreeMode.InCommunication -> HandsFreeCall.OffHook
         HandsFreeMode.Normal, HandsFreeMode.Other -> HandsFreeCall.Idle
+    }
+
+    /** [android.telephony.TelephonyManager] call-state integers. Unknown and idle stay idle. */
+    fun telephonyState(state: Int): HandsFreeCall = when (state) {
+        1 -> HandsFreeCall.Ringing
+        2 -> HandsFreeCall.OffHook
+        else -> HandsFreeCall.Idle
+    }
+
+    /**
+     * Audio mode wins when it already shows a call. A readable telephony state can show a ring
+     * before the mode leaves normal. A missing telephony reading does not invent a call.
+     */
+    fun combinedCall(mode: HandsFreeMode, telephonyState: Int?): HandsFreeCall {
+        val fromMode = call(mode)
+        if (fromMode != HandsFreeCall.Idle) return fromMode
+        return telephonyState?.let(::telephonyState) ?: HandsFreeCall.Idle
     }
 }
