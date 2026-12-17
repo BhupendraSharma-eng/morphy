@@ -52,6 +52,8 @@ class LocalIntents(private val catalog: AppCatalog, private val tools: DeviceToo
     private val call = Regex("^(?:call|dial|phone|ring)\\s+([\\p{L}][\\p{L}'.]*(?:\\s+[\\p{L}'.]+){0,2}|\\+?[\\d][\\d\\s-]{2,})$", RegexOption.IGNORE_CASE)
 
     fun match(input: String): Match? {
+        // A shortcut can open a conversation but cannot fulfill a send goal.
+        if (bhupendra.morphy.core.agent.MessageGoal.requested(input)) return null
         if (isDirectAirDropRequest(input)) return Match(tools.shareScoutDrop, JsonObject(emptyMap()))
         val text = input.trim().trimEnd('.', '!', '?')
         when (val alarm = parseAlarm(text, LocalDateTime.now())) {
