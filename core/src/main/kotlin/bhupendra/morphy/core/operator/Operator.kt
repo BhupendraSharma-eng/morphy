@@ -69,7 +69,7 @@ interface OperatorUi {
 /** [returnHome]: the operator's call on where to leave the user — home (job done) or in the app (screen is the point). */
 data class OperatorResult(
     val success: Boolean, val summary: String, val steps: Int, val returnHome: Boolean = false,
-    /** True if the task tapped something like Send/Post/Share/Reply — evidence the job finished in the background. */
+    /** An accepted send tap is evidence of an attempt only. It does not prove delivery. */
     val sentSomething: Boolean = false,
 )
 
@@ -98,6 +98,7 @@ class OperatorLoop(
         val history = mutableListOf<Msg>(Msg.User("Task: $task\n\nCurrent screen:\n$last"))
         val notes = mutableListOf<String>()
         var sent = false
+        val messaging = bhupendra.morphy.core.agent.MessageGoal.requested(task)
         // How often each exact screen has been seen: revisiting the same screen again and again = going in circles.
         val visits = HashMap<Int, Int>().apply { put(last.tree.hashCode(), 1) }
         var confirmedFinal = false
@@ -141,7 +142,10 @@ class OperatorLoop(
             s("why")?.let { ui.status(it) }
 
             val outcome: String = when (call.name) {
-                "done" -> return OperatorResult(true, s("summary") ?: "Done.", step, returnHome = s("end_on") != "app", sentSomething = sent)
+                "done" -> if (messaging && !sent) {
+                    return OperatorResult(false, "No successful Send action was observed. Check the chat before retrying.", step)
+                } else return OperatorResult(true,
+                    if (messaging) "Send was tapped. Delivery is unverified." else s("summary") ?: "Done.", step, returnHome = s("end_on") != "app", sentSomething = sent)
                     .also { trace("done (end_on=${s("end_on")}): ${it.summary}") }
                 // Giving up usually means the user has to take over right here (login, captcha…): stay unless told otherwise.
                 "give_up" -> return OperatorResult(false, s("reason") ?: "I couldn't finish.", step, returnHome = s("end_on") == "home", sentSomething = sent)
@@ -169,13 +173,21 @@ class OperatorLoop(
                         confirmedFinal = false
                         if (gate != null) gate else {
                             val t1 = System.currentTimeMillis()
-                            if (action is UiAction.Tap && screen.target(action.id)?.label?.let { SENT.containsMatchIn(it) } == true) sent = true
-                            if (action is UiAction.Type && action.enter) sent = true
+                            val sendTap = action is UiAction.Tap &&
+                                screen.target(action.id)?.label?.let { SENT.containsMatchIn(it) } == true
                             if (screen.isCancelled()) {
                                 trace("step $step: cancelled before the action")
                                 return OperatorResult(false, "Stopped.", step - 1)
                             }
+                            if (messaging && sendTap && sent) {
+                                return OperatorResult(false, "Send was already attempted. Check the chat before retrying.", step, sentSomething = true)
+                            }
                             val r = screen.act(action)
+                            // Enter may insert a newline. Only count an accepted Send action.
+                            if (sendTap) {
+                                if (r in setOf("ok", "tapped", "tapped (gesture)")) sent = true
+                                else if (messaging) return OperatorResult(false, "Send could not be confirmed. Check the chat before retrying.", step)
+                            }
                             if (screen.isCancelled()) {
                                 trace("step $step: cancelled")
                                 return OperatorResult(false, "Stopped.", step)
@@ -277,7 +289,7 @@ $confirmRule
     }
 
     companion object {
-        private val SENT = Regex("\\b(send|sent|post|share|reply|submit|done)\\b", RegexOption.IGNORE_CASE)
+        private val SENT = Regex("\\b(send)\\b", RegexOption.IGNORE_CASE)
         private val why: bhupendra.morphy.core.agent.SchemaBuilder.() -> Unit = { string("why", "Short status shown to the user") }
 
         val TOOLS: List<ToolSpec> = listOf(

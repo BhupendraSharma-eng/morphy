@@ -123,4 +123,26 @@ class AgentTest {
         Agent(ToolRegistry(), { "sys" }, reasoningEffort = { "high" }).run(p, "hello").toList()
         assertEquals("high", p.requests.single().reasoningEffort)
     }
+
+    @Test fun `send goal skips chat shortcut but explicit open still works`() = runTest {
+        var opens = 0
+        val shortcut = object : Tool {
+            override val spec = ToolSpec("run_app_action", "chat", schema {}, Risk.Handoff)
+            override suspend fun run(args: JsonObject): ToolOutcome {
+                opens++
+                return ToolOutcome("Opened")
+            }
+        }
+        fun script() = ScriptedProvider(
+            { LlmEvent.Completed("", listOf(ToolCall("s", "run_app_action", "{}"))) },
+            { LlmEvent.Completed("Which channel?", emptyList()) },
+        )
+        val agent = Agent(ToolRegistry(listOf(shortcut)), { "sys" })
+        val p = script()
+        agent.run(p, "Send hi to Jalaj and ask him how he's doing").toList()
+        assertEquals(0, opens)
+        assertTrue((p.requests.last().messages.last() as Msg.ToolResult).content.contains("every requested point"))
+        agent.run(script(), "Open Jalaj's chat").toList()
+        assertEquals(1, opens)
+    }
 }

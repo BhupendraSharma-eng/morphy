@@ -130,7 +130,7 @@ class OperatorTest {
     }
 
     @Test fun `the operator decides where to leave the user`() = runTest {
-        val sent = OperatorLoop(Script("done" to """{"summary":"Sent","end_on":"home"}"""), FakePhone(), Ui(true), settleMs = 0).run("text maa")
+        val sent = OperatorLoop(Script("tap" to """{"id":3}""", "done" to """{"summary":"Sent","end_on":"home"}"""), FakePhone(), Ui(true), settleMs = 0).run("text maa")
         assertTrue(sent.returnHome)
         val playing = OperatorLoop(Script("done" to """{"summary":"Playing","end_on":"app"}"""), FakePhone(), Ui(true), settleMs = 0).run("play lofi")
         assertFalse(playing.returnHome)
@@ -211,5 +211,22 @@ class OperatorTest {
         assertEquals("Stopped.", r.summary)
         assertEquals(1, fake.appliedActions.size)
         assertEquals(1, p.requests.size)
+    }
+
+    @Test fun `opening a contact cannot finish a send even when model claims success`() = runTest {
+        val p = Script("tap" to """{"id":1}""", "done" to """{"summary":"Sent"}""")
+        val result = OperatorLoop(p, FakePhone(), Ui(true)).run("send hi to Jalaj and ask how he's doing")
+        assertFalse(result.success)
+        assertFalse(result.sentSomething)
+    }
+
+    @Test fun `failed send must not count or be retried`() = runTest {
+        val phone = object : Screen by FakePhone() {
+            override suspend fun act(action: UiAction) = "failed (status=13)"
+        }
+        val p = Script("tap" to """{"id":3}""", "done" to """{"summary":"Sent"}""")
+        val result = OperatorLoop(p, phone, Ui(true)).run("In WhatsApp, send Maa: hello")
+        assertFalse(result.success)
+        assertFalse(result.sentSomething)
     }
 }

@@ -75,6 +75,7 @@ class Agent(
     fun run(provider: LlmProvider, userText: String): Flow<AgentEvent> = flow {
         lock.withLock {
             val checkpoint = history.size
+            val messaging = MessageGoal.requested(userText)
             val ctx = turnContext()
             history += Msg.User(if (ctx.isNullOrBlank()) userText else "$userText\n\n<context>\n$ctx\n</context>")
             compactOldToolResults()   // previous turns' bulky results aren't re-sent in full
@@ -103,7 +104,9 @@ class Agent(
 
                     for (call in c.toolCalls) {
                         val tool = tools[call.name]
-                        val result = if (tool == null) {
+                        val result = if (messaging && MessageGoal.navigationOnly(call.name)) {
+                            MessageGoal.REDIRECT
+                        } else if (tool == null) {
                             "Error: no tool named ${call.name}"
                         } else {
                             emit(AgentEvent.ToolRunning(call.name, tool.spec.label))

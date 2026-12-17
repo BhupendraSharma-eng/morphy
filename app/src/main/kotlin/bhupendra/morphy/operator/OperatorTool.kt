@@ -67,8 +67,8 @@ class OperatorTool(
         label = "Using your apps",
         risk = Risk.Act,
         untrustedOutput = true,   // it reads other apps' screens
-        description = "LAST RESORT for driving an app's UI. Prefer a direct tool, app action (find_app_actions / " +
-            "run_app_action) or deep link. Set attention to visible ONLY when the user explicitly chose to watch or " +
+        description = "Drive an app when direct tools cannot finish the task. A chat shortcut only opens a chat. " +
+            "Set attention to visible ONLY when the user explicitly chose to watch or " +
             "tapped Open with me, and quiet ONLY when they asked for a quiet lookup. Omit attention otherwise. A failed " +
             "or unavailable quiet route is never continued on the physical screen. Give ONE complete instruction.",
         parameters = schema(listOf("task")) {
@@ -97,7 +97,8 @@ class OperatorTool(
             )
         }
         // Don't consume the one-time shortcut offer when the user already chose the visible backend.
-        val offerStructured = attention != Attention.Visible && why.isNullOrBlank() &&
+        val offerStructured = !bhupendra.morphy.core.agent.MessageGoal.requested(task) &&
+            attention != Attention.Visible && why.isNullOrBlank() &&
             !bhupendra.morphy.device.ToolTiers.recentlyLooked() &&
             bhupendra.morphy.device.ToolTiers.shouldBounce(task)
         val facts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { routeFacts(task) }

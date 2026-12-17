@@ -100,9 +100,8 @@ class ForYou(
      */
     fun replyTo(to: String, text: String): String? {
         val q = to.trim().lowercase()
-        val matches = chats.entries.filter { it.value.first.lowercase() == q }.ifEmpty {
-            chats.entries.filter { it.value.first.lowercase().contains(q) || q.contains(it.value.first.lowercase()) }
-        }
+        if (q.isBlank() || text.isBlank()) return "recipient and message are required"
+        val matches = chats.entries.filter { it.value.first.trim().lowercase() == q }
         if (matches.isEmpty()) return "no recent chat notification for \"$to\""
         if (matches.size > 1) return "ambiguous: " + matches.joinToString { it.value.first }
         val key = matches.single().key
@@ -311,8 +310,8 @@ class ReplyInChatTool(private val forYouRef: () -> ForYou) : bhupendra.morphy.co
         val text = (args["text"] as? JsonPrimitive)?.contentOrNull ?: return bhupendra.morphy.core.agent.ToolOutcome("Error: text required")
         val error = kotlinx.coroutines.withContext(Dispatchers.Main) { forYouRef().replyTo(to, text) }
         return bhupendra.morphy.core.agent.ToolOutcome(
-            if (error == null) "Sent to $to: \"$text\" (instantly, via the notification)."
-            else "Couldn't reply instantly ($error). If needed, use operate_phone to send it in the app."
+            if (error == null) "Submitted a reply to $to via the notification. Delivery is unverified."
+            else "Reply unavailable ($error). Resolve ambiguity before proceeding. Never retry an uncertain send."
         )
     }
 }
