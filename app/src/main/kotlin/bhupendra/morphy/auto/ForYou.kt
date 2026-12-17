@@ -19,7 +19,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import bhupendra.morphy.core.intents.DirectMessageResult
+import bhupendra.morphy.core.intents.DirectSendDispatch
+import bhupendra.morphy.core.intents.MessageStatuses
 import bhupendra.morphy.core.llm.jsonObjectIn
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -49,13 +53,29 @@ data class ForYouItem(
 
 /** Sends text through a notification's inline-reply action (WhatsApp, Telegram, SMS…). */
 object RemoteReply {
-    fun send(context: Context, action: Notification.Action, text: String): Boolean {
-        val inputs = action.remoteInputs ?: return false
+    fun dispatch(context: Context, action: Notification.Action, text: String): DirectSendDispatch {
+        if (text.isBlank()) return DirectSendDispatch.Blocked("message text is required")
+        val inputs = action.remoteInputs
+        if (inputs.isNullOrEmpty() || inputs.none { it.allowFreeFormInput }) {
+            return DirectSendDispatch.Blocked("that chat notification has no text reply input")
+        }
         val intent = Intent()
         val results = Bundle().apply { inputs.forEach { putCharSequence(it.resultKey, text) } }
         RemoteInput.addResultsToIntent(inputs, intent, results)
-        return runCatching { action.actionIntent.send(context, 0, intent); true }.getOrDefault(false)
+        return try {
+            action.actionIntent.send(context, 0, intent)
+            DirectSendDispatch.Submitted
+        } catch (_: PendingIntent.CanceledException) {
+            DirectSendDispatch.Blocked("the notification reply expired before sending")
+        } catch (_: SecurityException) {
+            DirectSendDispatch.Blocked("permission was denied for that notification reply")
+        } catch (t: Throwable) {
+            DirectSendDispatch.Uncertain("reply submission failed (${t.message ?: t::class.simpleName})")
+        }
     }
+
+    fun send(context: Context, action: Notification.Action, text: String): Boolean =
+        dispatch(context, action, text) is DirectSendDispatch.Submitted
 }
 
 /**
@@ -73,7 +93,6 @@ class ForYou(
     private val _items = MutableStateFlow(load())
     val items: StateFlow<List<ForYouItem>> = _items
 
-    private val replyActions = ConcurrentHashMap<String, Notification.Action>()
     private val openIntents = ConcurrentHashMap<String, PendingIntent>()
     private val pending = ConcurrentHashMap<String, Long>()
     /** What Morphy itself sent per thread recently — so its own auto-replies don't count as "you replied". */
@@ -81,34 +100,39 @@ class ForYou(
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val trace = bhupendra.morphy.operator.OperatorTrace.sink(context, "foryou-trace.log", "MorphyForYou")
 
-    /** Every chat we've seen with an inline-reply action: display name → thread. Refreshed on each notification. */
-    private val chats = ConcurrentHashMap<String, Triple<String, String, Long>>()   // threadKey → (conversation, app, seenAt)
+    internal val directRouter: DirectReplyRouter<Notification.Action> = DirectReplyRouter(
+        dispatch = { _, action, body -> RemoteReply.dispatch(context, action, body) },
+        onSubmitted = { target, body ->
+            noteMorphySent(target.threadKey, body)
+            remove(target.threadKey) // you answered: nothing left "for you" there
+        },
+    )
 
     fun remember(threadKey: String, conversation: String, app: String, reply: Notification.Action?, open: PendingIntent?) {
-        reply?.let { replyActions[threadKey] = it; chats[threadKey] = Triple(conversation, app, System.currentTimeMillis()) }
+        directRouter.remember(threadKey, conversation, app, reply)
         open?.let { openIntents[threadKey] = it }
-        if (chats.size > 40) chats.entries.minByOrNull { it.value.third }?.let { chats.remove(it.key) }
     }
 
     /** Chats that can be answered instantly from their notification, most recent first. */
-    fun replyable(): List<Pair<String, String>> =
-        chats.entries.sortedByDescending { it.value.third }.map { it.key to "${it.value.first} (${it.value.second})" }
+    fun replyable(): List<Pair<String, String>> = directRouter.replyable()
 
     /**
-     * Reply instantly through the conversation's notification — no app opened. [to] is matched against chat names.
-     * Returns null on success, or a reason it couldn't.
+     * Reply through an exact matching notification with explicit channel resolution and honest status.
+     */
+    fun replyToDetailed(
+        to: String?,
+        text: String?,
+        channel: String? = null,
+        threadKey: String? = null,
+    ): DirectMessageResult = directRouter.replyTo(to, text, channel, threadKey)
+
+    /**
+     * Reply instantly through the conversation's notification — no app opened. [to] is matched strictly against chat names.
+     * Returns null when submitted, or a reason it couldn't.
      */
     fun replyTo(to: String, text: String): String? {
-        val q = to.trim().lowercase()
-        if (q.isBlank() || text.isBlank()) return "recipient and message are required"
-        val matches = chats.entries.filter { it.value.first.trim().lowercase() == q }
-        if (matches.isEmpty()) return "no recent chat notification for \"$to\""
-        if (matches.size > 1) return "ambiguous: " + matches.joinToString { it.value.first }
-        val key = matches.single().key
-        val action = replyActions[key] ?: return "that chat has no reply action"
-        if (!RemoteReply.send(context, action, text)) return "the app refused the reply (notification may have expired)"
-        remove(key)                                   // you answered: nothing left "for you" there
-        return null
+        val outcome = replyToDetailed(to, text)
+        return if (outcome.messageStatus == MessageStatuses.SUBMITTED) null else outcome.text
     }
 
     fun noteMorphySent(threadKey: String, text: String) { sentByMorphy[threadKey] = text to System.currentTimeMillis() }
@@ -131,6 +155,8 @@ class ForYou(
      * withdrawing it right after *Morphy* replied doesn't count; snoozes and timeouts don't either.
      */
     fun notificationGone(threadKey: String, reason: Int) {
+        directRouter.forget(threadKey)
+        openIntents.remove(threadKey)
         if (_items.value.none { it.threadKey == threadKey }) return
         val byYou = when (reason) {
             android.service.notification.NotificationListenerService.REASON_CLICK,
@@ -148,6 +174,7 @@ class ForYou(
     }
 
     fun keepOnly(liveThreads: Set<String>) {
+        directRouter.retain(liveThreads)
         val now = System.currentTimeMillis()
         val keep = _items.value.filter { it.threadKey in liveThreads || now - it.at < 60_000 }
         if (keep.size != _items.value.size) { trace("cleared ${_items.value.size - keep.size} handled while away"); save(keep) }
@@ -236,9 +263,12 @@ class ForYou(
 
     /** Send a quick reply straight into the chat; false if the conversation's notification is gone. */
     fun quickReply(item: ForYouItem, text: String): Boolean {
-        val action = replyActions[item.threadKey] ?: return false
+        val action = directRouter.actionFor(item.threadKey) ?: return false
         val ok = RemoteReply.send(context, action, text)
-        if (ok) remove(item.threadKey)   // you replied (through Morphy): done
+        if (ok) {
+            noteMorphySent(item.threadKey, text)
+            remove(item.threadKey)   // you replied (through Morphy): done
+        }
         return ok
     }
 
@@ -292,26 +322,49 @@ class ForYou(
 }
 
 /** The agent's instant reply path: straight through the chat notification, no app opened. */
-class ReplyInChatTool(private val forYouRef: () -> ForYou) : bhupendra.morphy.core.agent.Tool {
+class ReplyInChatTool internal constructor(
+    private val routerRef: () -> DirectReplyRouter<*>,
+    private val dispatcher: CoroutineDispatcher,
+    @Suppress("UNUSED_PARAMETER") marker: Unit,
+) : bhupendra.morphy.core.agent.Tool {
+    constructor(forYouRef: () -> ForYou) : this(
+        routerRef = { forYouRef().directRouter },
+        dispatcher = Dispatchers.Main,
+        marker = Unit,
+    )
+
     override val spec = bhupendra.morphy.core.agent.ToolSpec(
         name = "reply_in_chat",
         label = "Replying",
         risk = bhupendra.morphy.core.agent.Risk.Act,
         description = "Send a reply into a chat INSTANTLY through its notification (WhatsApp, Telegram, SMS…) without opening " +
-            "the app. Always prefer this over operate_phone when the chat is in the 'Replyable chats' list. Use the chat's name.",
+            "the app. Require an exact matching recipient and channel; pass channel whenever the user named an app or " +
+            "multiple apps match. Never guess or substitute SMS/another app. Preserve every requested point in one message. " +
+            "Submission does not confirm delivery; never retry an uncertain or submitted send.",
         parameters = bhupendra.morphy.core.agent.schema(listOf("to", "text")) {
-            string("to", "Chat or person name as listed, e.g. 'Maa' or 'Walk+Cycle'")
-            string("text", "The message to send, in the language the chat uses")
+            string("to", "Exact chat or person name without the app suffix, e.g. 'Maa' or 'Walk+Cycle'")
+            string("text", "Complete message to send, preserving every requested point")
+            string("channel", "Optional app/channel name or package (e.g. 'WhatsApp', 'Telegram', 'SMS')")
+            string("app", "Optional alias for channel")
+            string("thread_key", "Optional exact thread key when disambiguating multiple accounts/chats")
         },
     )
 
     override suspend fun run(args: JsonObject): bhupendra.morphy.core.agent.ToolOutcome {
-        val to = (args["to"] as? JsonPrimitive)?.contentOrNull ?: return bhupendra.morphy.core.agent.ToolOutcome("Error: to required")
-        val text = (args["text"] as? JsonPrimitive)?.contentOrNull ?: return bhupendra.morphy.core.agent.ToolOutcome("Error: text required")
-        val error = kotlinx.coroutines.withContext(Dispatchers.Main) { forYouRef().replyTo(to, text) }
-        return bhupendra.morphy.core.agent.ToolOutcome(
-            if (error == null) "Submitted a reply to $to via the notification. Delivery is unverified."
-            else "Reply unavailable ($error). Resolve ambiguity before proceeding. Never retry an uncertain send."
-        )
+        val to = (args["to"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val text = (args["text"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val channel = ((args["channel"] as? JsonPrimitive)?.contentOrNull
+            ?: (args["app"] as? JsonPrimitive)?.contentOrNull)?.takeIf { it.isNotBlank() }
+        val threadKey = (args["thread_key"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        if (to == null && threadKey == null) {
+            return bhupendra.morphy.core.agent.ToolOutcome("Error: to required", messageStatus = MessageStatuses.BLOCKED)
+        }
+        if (text == null) {
+            return bhupendra.morphy.core.agent.ToolOutcome("Error: text required", messageStatus = MessageStatuses.BLOCKED)
+        }
+        val outcome = kotlinx.coroutines.withContext(dispatcher) {
+            routerRef().replyTo(to = to, text = text, channel = channel, threadKey = threadKey)
+        }
+        return bhupendra.morphy.core.agent.ToolOutcome(outcome.text, messageStatus = outcome.messageStatus)
     }
 }

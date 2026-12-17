@@ -94,8 +94,9 @@ data class IncomingMessage(
     val history: List<Pair<String, String>> = emptyList(),
     /** The app's own timestamp for this message (0 if unknown) — two identical "Hi"s are still two messages. */
     val time: Long = 0,
+    val notificationScope: String? = null,
 ) {
-    val threadKey: String get() = "$pkg/$conversation"
+    val threadKey: String get() = if (notificationScope == null) "$pkg/$conversation" else "$pkg/$notificationScope/$conversation"
     val identity: String get() = "$text@$time"
 }
 

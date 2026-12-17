@@ -401,11 +401,14 @@ For automated messages (OTPs, promos, delivery updates, bank alerts) set reply t
     }
 
     /** The conversation a notification belongs to, keyed like [IncomingMessage.threadKey]. */
+    private fun notificationScope(sbn: StatusBarNotification): String =
+        "${sbn.user.hashCode()}/${sbn.notification.shortcutId ?: sbn.key}"
+
     private fun threadKeyOf(sbn: StatusBarNotification): String? {
         val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(sbn.notification)
         val conversation = style?.conversationTitle?.toString()
             ?: sbn.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: return null
-        return "${sbn.packageName}/$conversation"
+        return "${sbn.packageName}/${notificationScope(sbn)}/$conversation"
     }
 
     /** A chat notification's thread (MessagingStyle only): For You judges these, so the ranker doesn't have to. */
@@ -428,7 +431,7 @@ For automated messages (OTPs, promos, delivery updates, bank alerts) set reply t
         if (last.person != null && last.person?.name?.toString() != me) return null
         val conversation = style.conversationTitle?.toString()
             ?: sbn.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: return null
-        return "${sbn.packageName}/$conversation" to last.text?.toString()
+        return "${sbn.packageName}/${notificationScope(sbn)}/$conversation" to last.text?.toString()
     }
 
     private fun extract(sbn: StatusBarNotification): IncomingMessage? {
@@ -457,7 +460,7 @@ For automated messages (OTPs, promos, delivery updates, bank alerts) set reply t
                 history = style.messages.takeLast(9).dropLast(1).map {
                     (it.person?.name?.toString() ?: me ?: "Me") to it.text?.toString().orEmpty()
                 },
-                time = last.timestamp,
+                time = last.timestamp, notificationScope = notificationScope(sbn),
             )
         }
 
@@ -465,7 +468,7 @@ For automated messages (OTPs, promos, delivery updates, bank alerts) set reply t
         val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         if (title.isEmpty() || text.isEmpty() || Regex("^\\d+ new messages?$").matches(text)) return null
-        return IncomingMessage(sbn.packageName, app, title, title, text, isGroup = false, time = sbn.postTime)
+        return IncomingMessage(sbn.packageName, app, title, title, text, isGroup = false, time = sbn.postTime, notificationScope = notificationScope(sbn))
     }
 
     companion object {
