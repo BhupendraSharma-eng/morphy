@@ -78,18 +78,18 @@ private const val HANDS_FREE_STOP = "Stop hands-free"
  * recompose the draft, the transcript, or this row. Hands-free starts only from its button.
  */
 @Composable
-fun AssistantVoiceBar(session: AssistantSession, onFieldFocus: (Boolean) -> Unit) {
+fun AssistantVoiceBar(session: AssistantSession, workspaceActive: Boolean, onFieldFocus: (Boolean) -> Unit) {
     val controller = remember { AssistantVoiceController() }
     HandsFreeHandoff(session, controller)
     Column {
-        AssistantVoiceStatus(session, controller)
+        AssistantVoiceStatus(session, controller, workspaceActive)
         Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHighest, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
             Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                AssistantDictationOrb(session, controller)
+                AssistantDictationOrb(session, controller, workspaceActive)
                 Spacer(Modifier.size(8.dp))
                 AssistantDraftField(session, controller, onFieldFocus, Modifier.weight(1f))
                 AssistantHandsFreeButton(session, controller)
-                AssistantTrailingButton(session, controller)
+                AssistantTrailingButton(session, controller, workspaceActive)
             }
         }
     }
@@ -128,14 +128,14 @@ private fun HandsFreeHandoff(session: AssistantSession, controller: AssistantVoi
 }
 
 @Composable
-private fun AssistantVoiceStatus(session: AssistantSession, controller: AssistantVoiceController) {
+private fun AssistantVoiceStatus(session: AssistantSession, controller: AssistantVoiceController, workspaceActive: Boolean) {
     val phase by session.graph.live.state.collectAsState()
     val settings by session.graph.settings.state.collectAsState()
     val context = LocalContext.current
     val model = assistantVoiceModel(phase.asPhase(), controller.awaitingMic, textBusy = false)
     val handsFree = model.statusLabel
     val dictation = handsFree == null && session.listening
-    val acting = if (handsFree == null) session.busy as? Busy.Acting else null
+    val acting = if (!workspaceActive && handsFree == null) session.busy as? Busy.Acting else null
     val proactive = if (handsFree == null && settings.loaded) proactiveVoiceGuidance(
         microphoneGranted = context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED,
         googleKeyPresent = settings.googleApiKey.isNotBlank(),
@@ -177,7 +177,7 @@ private fun AssistantVoiceStatus(session: AssistantSession, controller: Assistan
 }
 
 @Composable
-private fun AssistantDictationOrb(session: AssistantSession, controller: AssistantVoiceController) {
+private fun AssistantDictationOrb(session: AssistantSession, controller: AssistantVoiceController, workspaceActive: Boolean) {
     val phase by session.graph.live.state.collectAsState()
     val model = assistantVoiceModel(phase.asPhase(), controller.awaitingMic, textBusy = false)
     val haptics = LocalHapticFeedback.current
@@ -205,7 +205,7 @@ private fun AssistantDictationOrb(session: AssistantSession, controller: Assista
         contentAlignment = Alignment.Center,
     ) {
         if (phase != LiveSession.State.Off) LiveOrb(session, phase.asPhase())
-        else DictationOrb(session)
+        else DictationOrb(session, workspaceActive)
     }
 }
 
@@ -218,8 +218,8 @@ private fun LiveOrb(session: AssistantSession, phase: HandsFreePhase) {
 
 /** Subscribes to the one-shot meter only while hands-free is off. */
 @Composable
-private fun DictationOrb(session: AssistantSession) {
-    AgentOrb(session.busy.mood(session.listening), session.voiceLevel, size = 40.dp)
+private fun DictationOrb(session: AssistantSession, workspaceActive: Boolean) {
+    AgentOrb((if (workspaceActive) Busy.Idle else session.busy).mood(session.listening), session.voiceLevel, size = 40.dp)
 }
 
 @Composable
@@ -277,10 +277,11 @@ private fun AssistantHandsFreeButton(session: AssistantSession, controller: Assi
 }
 
 @Composable
-private fun AssistantTrailingButton(session: AssistantSession, controller: AssistantVoiceController) {
+private fun AssistantTrailingButton(session: AssistantSession, controller: AssistantVoiceController, workspaceActive: Boolean) {
     val phase by session.graph.live.state.collectAsState()
     val model = assistantVoiceModel(phase.asPhase(), controller.awaitingMic, session.busy != Busy.Idle)
-    val trailing = trailingControl(model, session.input.isNotBlank())
+    val trailing = if (workspaceActive && phase == LiveSession.State.Off) TrailingControl.None
+        else trailingControl(model, session.input.isNotBlank())
     val haptics = LocalHapticFeedback.current
     AnimatedContent(
         targetState = trailing,

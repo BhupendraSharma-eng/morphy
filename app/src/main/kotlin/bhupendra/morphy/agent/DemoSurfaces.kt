@@ -18,15 +18,8 @@ internal fun consentSurface(item: DemoItem) = Surface(
     title = "Allow this lookup?",
     tone = Tone.Primary,
     blocks = listOf(
-        Block.Text(
-            "I'll read the return deadline for ${item.name} from the Morphy display fixture. " +
-                "The answer stays on this phone — it isn't sent to an AI.",
-        ),
-        Block.ListBlock(listOf(
-            Item("Which app", "Morphy display fixture"),
-            Item("What can change", "Nothing. Read only."),
-            Item("How to stop", "Stop, or Cancel."),
-        )),
+        Block.Text("**${item.name}** · return deadline. I'll read it here, and the answer stays on this phone."),
+        Block.ListBlock(listOf(demoDetails())),
     ),
     form = FormSpec(submitLabel = "Allow this lookup", cancelLabel = "Cancel"),
 )
@@ -45,15 +38,15 @@ internal fun progressSurface(id: String, item: DemoItem) = Surface(
     title = LOOKUP_PROGRESS,
     tone = Tone.Primary,
     blocks = listOf(
-        Block.Text("${item.name} · ${item.sku}"),
-        Block.ListBlock(listOf(
-            Item("Which app", "Morphy display fixture"),
-            Item("What can change", "Nothing. Read only."),
-            Item("How to stop", "Stop."),
-        )),
+        Block.Text("**${item.name}** · return deadline"),
+        Block.ListBlock(listOf(demoDetails(sku = item.sku))),
     ),
 )
 
+/**
+ * The title is the answer, or an honest miss. This file never invents a date: a retrieval stamp is shown
+ * under Details only after the host verified one. Item and purpose sit above that row; retry stays with them.
+ */
 internal fun resultSurface(id: String, sku: String, shown: CatalogPresentation) = Surface(
     id = id,
     title = shown.title,
@@ -63,14 +56,24 @@ internal fun resultSurface(id: String, sku: String, shown: CatalogPresentation) 
         CatalogTone.Failure -> Tone.Error
     },
     blocks = buildList {
-        if (shown.item.isNotBlank()) add(Block.Text(shown.item))
-        add(Block.ListBlock(buildList {
-            add(Item("Which app", "Morphy display fixture"))
-            add(Item("What can change", "Nothing. Read only."))
-            add(Item("Catalog id", sku))
-            shown.retrieved?.let { add(Item("Retrieved", it)) }
-        }))
-        if (shown.note.isNotBlank()) add(Block.Text(shown.note))
+        if (shown.item.isNotBlank()) add(Block.Text("**${shown.item}** · return deadline"))
         shown.retryPhrase?.let { add(Block.Chips(listOf(Option("Try again", Action.Say(it))))) }
+        add(Block.ListBlock(listOf(demoDetails(
+            sku = sku,
+            retrieved = shown.retrieved?.takeIf { shown.verified && it.isNotBlank() },
+            note = shown.note,
+        ))))
     },
+)
+
+/** App, read-only, catalog id, and the explanation. One row, so it does not push the answer off screen. */
+private fun demoDetails(sku: String? = null, retrieved: String? = null, note: String? = null) = Item(
+    title = "Details",
+    subtitle = listOfNotNull(
+        "Morphy display fixture",
+        "Read only",
+        sku?.let { "Catalog id $it" },
+        retrieved?.let { "Retrieved $it" },
+        note?.takeIf { it.isNotBlank() },
+    ).joinToString(" · "),
 )

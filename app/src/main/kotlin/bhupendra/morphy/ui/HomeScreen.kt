@@ -84,6 +84,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import bhupendra.morphy.auto.Emergency
+import bhupendra.morphy.core.workspace.WorkspacePhase
 import bhupendra.morphy.data.CanvasItem
 import bhupendra.morphy.auto.UrgentAlert
 import kotlinx.coroutines.delay
@@ -101,14 +102,13 @@ fun HomeScreen(
     onAddWidget: (android.appwidget.AppWidgetProviderInfo) -> Unit = {},
 ) {
     val settings by vm.graph.settings.state.collectAsState()
+    val workspace by vm.graph.runtime.workspace.collectAsState()
     val context = androidx.compose.ui.platform.LocalContext.current
     val listState = rememberLazyListState()
     val headerWasCompact = remember { androidx.compose.runtime.mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
 
-    // New content always slides in right above the input bar.
-    LaunchedEffect(vm.canvas.size) { if (vm.canvas.isNotEmpty()) listState.animateScrollToItem(0) }
-    // Back clears what you typed / stops listening. It never stops the agent — that's the Stop button's job.
+    // Back clears what you typed / stops listening. It never stops the agent — Stop does.
     BackHandler(enabled = vm.input.isNotEmpty() || vm.mood == AgentMood.Listening) {
         if (vm.mood == AgentMood.Listening) vm.stopListening()
         vm.input = ""
@@ -160,6 +160,13 @@ fun HomeScreen(
             last = p
         }
     }
+    // Entering an approval hides the keyboard so the first tap reaches Allow or Cancel.
+    LaunchedEffect(workspace.phase) {
+        if (workspace.phase == WorkspacePhase.APPROVAL) {
+            pageFocus.clearFocus(force = true)
+            pageKeyboard?.hide()
+        }
+    }
     LaunchedEffect(pager) { vm.homeRequests.collect { if (pager.currentPage != HOME_PAGE) pager.animateScrollToPage(HOME_PAGE) } }
     LaunchedEffect(pager) { vm.spacesRequests.collect { pager.animateScrollToPage(0) } }
     BackHandler(enabled = pager.currentPage != HOME_PAGE) { pageScope.launch { pager.animateScrollToPage(HOME_PAGE) } }
@@ -196,12 +203,15 @@ fun HomeScreen(
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
             @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
             val typing = androidx.compose.foundation.layout.WindowInsets.isImeVisible
-            val clockExpanded = vm.canvas.isEmpty() && !typing && roomForClock
+            val parked = vm.launcherCalm && !Demo.active
+            val showHome = parked || vm.canvas.isEmpty()
+            val offer = if (parked && vm.input.isEmpty()) vm.resumeOffer else null
+            val clockExpanded = showHome && !typing && roomForClock
             androidx.compose.runtime.SideEffect { headerWasCompact.value = !clockExpanded }
             Header(
                 onOpenSettings = onOpenSettings,
                 onClear = { vm.clearCanvas() },
-                showClear = vm.canvas.isNotEmpty(),
+                showClear = !showHome,
                 expanded = clockExpanded,
             )
 
@@ -217,12 +227,34 @@ fun HomeScreen(
             AnimatedVisibility(forYou.isNotEmpty() && emergency == null,
                 enter = expandVertically(MaterialTheme.motionScheme.defaultSpatialSpec()) + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                 Box(if (freeSwipe) Modifier.nestedScroll(homeScroll) else Modifier) {
-                    ForYouCard(forYou, vm, compact = vm.canvas.isNotEmpty())
+                    ForYouCard(forYou, vm, compact = !showHome)
                 }
             }
 
             val realPlayers by vm.graph.media.players.collectAsState()
             val players = if (Demo.active) emptyList() else realPlayers
+            // Newest first. A card is scrolled on screen, then anchored at its heading so the answer is not left above the fold.
+            val waiting by vm.graph.runtime.waiting.collectAsState()
+            val rows = if (parked) emptyList() else collapseDuplicateAcknowledgements(vm.canvas, workspace)
+                .asReversed()
+                .filterNot { it is CanvasItem.Reply && !it.streaming && it.text.isBlank() }
+            val anchor = rememberHeadingAnchor()
+            val anchorToken = workspaceAnchorToken(rows.firstOrNull(), workspace.phase)
+            val bandPx = with(density) { WorkspaceHeadingBand.toPx() }
+            val buttonsOnly = buttonApproval(rows.firstOrNull(), waiting, Demo.waiting.value)
+            LaunchedEffect(buttonsOnly) {
+                if (buttonsOnly) {
+                    pageFocus.clearFocus(force = true)
+                    pageKeyboard?.hide()
+                }
+            }
+            LaunchedEffect(rows.size, anchorToken) {
+                if (rows.isEmpty()) return@LaunchedEffect
+                listState.animateScrollToItem(0)
+                val token = anchorToken ?: return@LaunchedEffect
+                if (token == anchor.consumed) return@LaunchedEffect
+                if (anchor.anchorHeading(bandPx)) anchor.consumed = token
+            }
             LazyColumn(
                 state = listState,
                 reverseLayout = true,
@@ -232,18 +264,40 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
             ) {
                 // Blank finished replies (older conversations saved one before a tool call) aren't shown.
-                items(vm.canvas.asReversed().filterNot { it is CanvasItem.Reply && !it.streaming && it.text.isBlank() }, key = { it.key }) { item ->
+                items(rows, key = { it.key }) { item ->
+                    val heading = if (anchorToken != null && item.key == rows.firstOrNull()?.key) anchor else null
                     Box(Modifier.animateItem(
                         fadeInSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
                         placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
                         fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
                     )) {
-                        Entrance(item.key, vm.entered) {
-                            LongPressMenu(item, onPin = pinAction(item, vm, context)) { CanvasItemView(item, vm, settings.themedIcons) }
+                        WorkspaceHeadingAnchor(heading) {
+                            Entrance(item.key, vm.entered) {
+                                LongPressMenu(item, onPin = pinAction(item, vm, context)) { CanvasItemView(item, vm, settings.themedIcons) }
+                            }
                         }
                     }
                 }
-                if (vm.canvas.isEmpty()) {
+                if (showHome) {
+                    if (offer != null) item(key = "resume-thread") {
+                        Surface(
+                            onClick = { vm.reopenParkedThread() },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = scheme.surfaceContainerHigh,
+                        ) {
+                            Text(
+                                when {
+                                    workspace.phase == WorkspacePhase.APPROVAL -> "Review request"
+                                    offer.draft.isNotEmpty() -> "Resume draft"
+                                    else -> "Resume conversation"
+                                } + " · " + offer.title,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                     // Media sits nearest the thumb (reverse layout: first item is lowest), under the glance.
                     if (players.isNotEmpty()) item(key = "now-playing") {
                         Box(Modifier.animateItem()) { NowPlaying(players, vm.graph.media) }
@@ -259,7 +313,17 @@ fun HomeScreen(
             }
 
             // The input bar is always a launch pad: swipe up from it for apps (even out of a long text field).
-            Box(Modifier.nestedScroll(homeScroll)) { IntentBar(vm, settings.themedIcons, hasMic, onOpenApps) }
+            // The workspace row sits in the layout, not over it, and disappears while nothing is running.
+            Box(Modifier.fillMaxWidth().nestedScroll(homeScroll)) {
+                Column(Modifier.fillMaxWidth()) {
+                    WorkspaceStrip(
+                        workspace,
+                        onStop = { vm.graph.runtime.cancelWorkspace(it) },
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                    IntentBar(vm, settings.themedIcons, hasMic, onOpenApps, workspace.phase, buttonsOnly)
+                }
+            }
         }
         }
       }
@@ -465,7 +529,14 @@ private fun Header(onOpenSettings: () -> Unit, onClear: () -> Unit, showClear: B
 }
 
 @Composable
-private fun IntentBar(vm: HomeViewModel, themed: Boolean, hasMic: () -> Boolean, onOpenApps: () -> Unit) {
+private fun IntentBar(
+    vm: HomeViewModel,
+    themed: Boolean,
+    hasMic: () -> Boolean,
+    onOpenApps: () -> Unit,
+    workspacePhase: WorkspacePhase,
+    buttonApproval: Boolean,
+) {
     val scheme = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -477,7 +548,14 @@ private fun IntentBar(vm: HomeViewModel, themed: Boolean, hasMic: () -> Boolean,
         delay(40)
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { vm.graph.search.search(vm.input) }
     }
-    val busy = vm.mood is AgentMood.Thinking || vm.mood is AgentMood.Acting || vm.mood == AgentMood.Speaking
+    // While a decision or a running workspace task is on screen, its own control is the only Stop.
+    val workspaceBusy = buttonApproval || workspacePhase == WorkspacePhase.APPROVAL || workspacePhase == WorkspacePhase.RUNNING
+    val busy = !workspaceBusy && (vm.mood is AgentMood.Thinking || vm.mood is AgentMood.Acting || vm.mood == AgentMood.Speaking)
+    val orbMood = when {
+        vm.mood == AgentMood.Listening || vm.mood == AgentMood.Speaking -> vm.mood
+        workspacePhase == WorkspacePhase.APPROVAL || buttonApproval -> AgentMood.Idle
+        else -> vm.mood
+    }
     var focused by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -493,7 +571,7 @@ private fun IntentBar(vm: HomeViewModel, themed: Boolean, hasMic: () -> Boolean,
             SearchPanel(results, vm, themed, onDone = { vm.input = ""; keyboard?.hide() })
         }
 
-        AnimatedVisibility(vm.mood is AgentMood.Acting || vm.mood == AgentMood.Listening, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
+        AnimatedVisibility((vm.mood is AgentMood.Acting && !workspaceBusy) || vm.mood == AgentMood.Listening, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
             val label = when (val m = vm.mood) { is AgentMood.Acting -> m.label + "…"; AgentMood.Listening -> "Listening…"; else -> "" }
             Text(label, style = MaterialTheme.typography.labelLargeEmphasized, color = scheme.primary, modifier = Modifier.padding(start = 20.dp))
         }
@@ -525,7 +603,7 @@ private fun IntentBar(vm: HomeViewModel, themed: Boolean, hasMic: () -> Boolean,
                         }
                     },
                     contentAlignment = Alignment.Center,
-                ) { AgentOrb(vm.mood, vm.voiceLevel, size = 44.dp) }
+                ) { AgentOrb(orbMood, vm.voiceLevel, size = 44.dp) }
 
                 Spacer(Modifier.size(10.dp))
                 Box(Modifier.weight(1f).heightIn(min = 52.dp).padding(vertical = 12.dp), contentAlignment = Alignment.CenterStart) {

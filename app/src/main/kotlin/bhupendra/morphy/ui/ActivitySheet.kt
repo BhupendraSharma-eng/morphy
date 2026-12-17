@@ -30,6 +30,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import bhupendra.morphy.agent.LedgerEntry
 import bhupendra.morphy.agent.Origin
+import bhupendra.morphy.core.workspace.WorkspacePhase
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -40,6 +41,7 @@ private enum class ActivityFilter(val label: String) { All("All"), Asked("You as
 /** Everything Morphy has done — asked or automatic — grouped by day. Its own page, not a settings section. */
 @Composable
 fun ActivitySheet(vm: HomeViewModel, onDismiss: () -> Unit) {
+    val workspace by vm.graph.runtime.workspace.collectAsState()
     val realEntries by vm.graph.ledger.entries.collectAsState()
     val entries = if (Demo.active) Demo.ledger else realEntries
     var filter by remember { mutableStateOf(ActivityFilter.All) }
@@ -62,12 +64,21 @@ fun ActivitySheet(vm: HomeViewModel, onDismiss: () -> Unit) {
         Column(Modifier.fillMaxHeight(0.94f)) {
             Column(Modifier.padding(horizontal = 24.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Activity", style = MaterialTheme.typography.headlineMediumEmphasized)
+                CatalogPreviewButton()
                 Text("Everything I've done for you — asked or automatic.", style = MaterialTheme.typography.bodyMedium,
                     color = scheme.onSurfaceVariant)
                 Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ActivityFilter.entries.forEach { f ->
                         ToggleButton(checked = filter == f, onCheckedChange = { filter = f }) { Text(f.label) }
                     }
+                }
+                if (workspace.phase != WorkspacePhase.IDLE) {
+                    WorkspaceStrip(
+                        workspace,
+                        showOutcome = true,
+                        onStop = { vm.graph.runtime.cancelWorkspace(it) },
+                        modifier = Modifier.padding(top = 16.dp),
+                    )
                 }
             }
             if (shown.isEmpty()) {

@@ -50,13 +50,25 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import bhupendra.morphy.assistantvoice.AssistantVoiceBar
 import bhupendra.morphy.core.surface.Action
+import bhupendra.morphy.core.workspace.WorkspacePhase
 import bhupendra.morphy.data.CanvasItem
 import bhupendra.morphy.ui.SurfaceCard
+import bhupendra.morphy.ui.WorkspaceHeadingAnchor
+import bhupendra.morphy.ui.WorkspaceHeadingBand
+import bhupendra.morphy.ui.WorkspaceStrip
+import bhupendra.morphy.ui.buttonApproval
+import bhupendra.morphy.ui.collapseDuplicateAcknowledgements
 import bhupendra.morphy.ui.copyOnLongPress
+import bhupendra.morphy.ui.rememberHeadingAnchor
+import bhupendra.morphy.ui.anchorHeading
 import bhupendra.morphy.ui.richText
+import bhupendra.morphy.ui.workspaceAnchorToken
 
 /**
  * The floating assistant: a single expressive card at the bottom of the screen, the app you were in still
@@ -69,14 +81,33 @@ fun AssistantPanel(s: AssistantSession) {
     var entered by remember { mutableStateOf(false) }
     LaunchedEffect(s.shownAt) { entered = false; entered = true }
 
+    val workspace by s.graph.runtime.workspace.collectAsState()
     val all = s.graph.canvas.items
-    val items = all.filter { it.key !in s.since }
+    val items = collapseDuplicateAcknowledgements(all.filter { it.key !in s.since }, workspace)
     val waiting by s.graph.runtime.waiting.collectAsState()
     var fieldFocused by remember { mutableStateOf(false) }
     val settings by s.graph.settings.state.collectAsState()
     val list = rememberLazyListState()
-    LaunchedEffect(items.size, (items.lastOrNull() as? CanvasItem.Reply)?.text?.length) {
-        if (items.isNotEmpty()) list.animateScrollToItem(items.lastIndex)
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val anchor = rememberHeadingAnchor()
+    val anchorToken = workspaceAnchorToken(items.lastOrNull(), workspace.phase)
+    val bandPx = with(LocalDensity.current) { WorkspaceHeadingBand.toPx() }
+    val buttonsOnly = buttonApproval(items.lastOrNull(), waiting)
+    // Entering an approval hides the keyboard so the first tap reaches Allow or Cancel.
+    LaunchedEffect(workspace.phase, buttonsOnly) {
+        if (workspace.phase == WorkspacePhase.APPROVAL || buttonsOnly) {
+            fieldFocused = false
+            focus.clearFocus(force = true)
+            keyboard?.hide()
+        }
+    }
+    LaunchedEffect(items.size, (items.lastOrNull() as? CanvasItem.Reply)?.text?.length, anchorToken) {
+        if (items.isEmpty()) return@LaunchedEffect
+        list.animateScrollToItem(items.lastIndex)
+        val token = anchorToken ?: return@LaunchedEffect
+        if (token == anchor.consumed) return@LaunchedEffect
+        if (anchor.anchorHeading(bandPx)) anchor.consumed = token
     }
 
     Box(
@@ -139,6 +170,8 @@ fun AssistantPanel(s: AssistantSession) {
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             items(items, key = { it.key }) { item ->
+                                val heading = if (anchorToken != null && item.key == items.lastOrNull()?.key) anchor else null
+                                WorkspaceHeadingAnchor(heading) {
                                 Box(Modifier.animateItem().copyOnLongPress(item)) {
                                     when (item) {
                                         is CanvasItem.UserEcho -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -161,12 +194,19 @@ fun AssistantPanel(s: AssistantSession) {
                                             color = if (item.error) scheme.error else scheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp))
                                     }
                                 }
+                                }
                             }
                         }
                     }
 
+                    val workspaceActive = workspace.phase == WorkspacePhase.APPROVAL || workspace.phase == WorkspacePhase.RUNNING
+                    WorkspaceStrip(
+                        workspace,
+                        onStop = { s.graph.runtime.cancelWorkspace(it) },
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                     // Voice row reads the mic level itself, so ticks don't rebuild the transcript above.
-                    AssistantVoiceBar(s, onFieldFocus = { fieldFocused = it })
+                    AssistantVoiceBar(s, workspaceActive, onFieldFocus = { fieldFocused = it })
                 }
             }
         }
