@@ -147,8 +147,8 @@ internal fun HomeSearchOverlay(vm: HomeViewModel, themed: Boolean, onDismiss: ()
                 .statusBarsPadding().navigationBarsPadding().imePadding()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             shape = RoundedCornerShape(32.dp),
-            color = scheme.surfaceContainer.copy(alpha = 0.86f),
-            shadowElevation = 8.dp,
+            color = scheme.surfaceContainerHigh.copy(alpha = 0.88f),
+            shadowElevation = 0.dp,
         ) {
           Column(Modifier.fillMaxWidth()) {
             Box(Modifier.weight(1f, fill = false).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {

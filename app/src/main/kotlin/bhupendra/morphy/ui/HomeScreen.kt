@@ -17,6 +17,12 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -169,9 +175,10 @@ fun HomeScreen(
     var barSnapshot by remember { mutableStateOf("") }
     val onLauncher = (vm.launcherCalm && !Demo.active) || vm.canvas.isEmpty()
     // Only the render layer reads animated progress. Keep the pager out of the animation loop.
+    val backdrop = rememberGraphicsLayer()
     val blurSteps = remember(density) {
         Array(7) { step ->
-            val radius = with(density) { step.dp.toPx() }
+            val radius = with(density) { step.dp.toPx() / 3f }
             if (step == 0) null else BlurEffect(radius, radius, TileMode.Clamp)
         }
     }
@@ -222,8 +229,19 @@ fun HomeScreen(
           bhupendra.morphy.Startup.mark("home composed")
           kotlinx.coroutines.delay(250); sidePages = 1
       }
-      androidx.compose.foundation.pager.HorizontalPager(pager, Modifier.fillMaxSize().graphicsLayer {
-          renderEffect = blurSteps[(blurProgress.value.coerceIn(0f, 1f) * blurSteps.lastIndex + 0.5f).toInt()]
+      androidx.compose.foundation.pager.HorizontalPager(pager, Modifier.fillMaxSize().drawWithContent {
+          val blur = blurSteps[(blurProgress.value.coerceIn(0f, 1f) * blurSteps.lastIndex + 0.5f).toInt()]
+          if (blur == null) {
+              drawContent()
+          } else {
+              // Blur one ninth as many pixels. The overlay and editor stay at native resolution.
+              val reduced = IntSize((size.width.toInt() + 2) / 3, (size.height.toInt() + 2) / 3)
+              backdrop.renderEffect = blur
+              backdrop.record(size = reduced) {
+                  scale(1f / 3f, pivot = Offset.Zero) { this@drawWithContent.drawContent() }
+              }
+              scale(3f, pivot = Offset.Zero) { drawLayer(backdrop) }
+          }
       }.then(if (searching) Modifier.clearAndSetSemantics { } else Modifier), userScrollEnabled = !searching, beyondViewportPageCount = sidePages) { page ->
         if (page == 0) { SpacesPage(vm, onAddWidget); return@HorizontalPager }
         if (page == 2) { ConversationsPage(vm, onDone = { pageScope.launch { pager.animateScrollToPage(HOME_PAGE) } }); return@HorizontalPager }
