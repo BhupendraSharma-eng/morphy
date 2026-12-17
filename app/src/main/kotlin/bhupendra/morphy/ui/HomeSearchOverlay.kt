@@ -6,6 +6,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
@@ -64,12 +67,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /**
- * Full-screen search. The parent owns the scale/fade, Back, Home, and lifecycle dismissal.
+ * Floating Home search. The parent owns the scale/fade, Back, Home, and lifecycle dismissal.
  * Back leaves [HomeViewModel.input] alone so a draft survives; Send goes through [HomeViewModel.submit].
  * A picked result dismisses. Results from an older query are not shown, so a late search cannot be opened.
  */
 @Composable
-internal fun HomeSearchPage(vm: HomeViewModel, themed: Boolean, onDismiss: () -> Unit) {
+internal fun HomeSearchOverlay(vm: HomeViewModel, themed: Boolean, onDismiss: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -135,21 +138,39 @@ internal fun HomeSearchPage(vm: HomeViewModel, themed: Boolean, onDismiss: () ->
         onDismiss()
     }
 
-    Surface(
-        color = scheme.surface,
-        modifier = Modifier
-            .fillMaxSize()
-            .semantics { paneTitle = "Search" },
-    ) {
-        Column(
-            Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding(),
+    Box(Modifier.fillMaxSize().semantics { paneTitle = "Search" }) {
+        Box(Modifier.fillMaxSize()
+            .background(scheme.scrim.copy(alpha = 0.22f))
+            .pointerInput(Unit) { detectTapGestures { leave() } })
+        Surface(
+            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .statusBarsPadding().navigationBarsPadding().imePadding()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            shape = RoundedCornerShape(32.dp),
+            color = scheme.surfaceContainer.copy(alpha = 0.86f),
+            shadowElevation = 8.dp,
         ) {
+          Column(Modifier.fillMaxWidth()) {
+            Box(Modifier.weight(1f, fill = false).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                when {
+                    query.isBlank() -> FrequentApps(vm, themed, apps, onOpen = { leave(picked = true) })
+                    !shown.isEmpty -> Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        SearchPanel(shown, vm, themed, canOpen = {
+                            frozenQuery == null && vm.input == shownSettled
+                        }) { leave(picked = true) }
+                    }
+                    fresh -> Text(
+                        "Nothing on the phone matches. Send it to Morphy.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 20.dp),
+                    )
+                    else -> Unit
+                }
+            }
             Row(
-                Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 4.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(onClick = { leave() }, shapes = IconButtonDefaults.shapes()) {
@@ -225,30 +246,12 @@ internal fun HomeSearchPage(vm: HomeViewModel, themed: Boolean, onDismiss: () ->
                     ) { Icon(Icons.Rounded.ArrowUpward, "Send") }
                 }
             }
-
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-                when {
-                    query.isBlank() -> FrequentApps(vm, themed, apps, onOpen = { leave(picked = true) })
-                    !shown.isEmpty -> Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        SearchPanel(shown, vm, themed, canOpen = {
-                            frozenQuery == null && vm.input == shownSettled
-                        }) { leave(picked = true) }
-                    }
-                    fresh -> Text(
-                        "Nothing on the phone matches. Send it to Morphy.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = scheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 20.dp),
-                    )
-                    else -> Unit
-                }
-            }
+          }
         }
     }
 }
 
-/** Suggestions stay below the field as the keyboard animates. */
+/** Suggestions grow upward so the field stays within reach. */
 @Composable
 private fun FrequentApps(
     vm: HomeViewModel,

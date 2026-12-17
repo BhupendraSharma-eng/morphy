@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compact ADB regression smoke test for Morphy Home <-> HomeSearchPage.
+# Compact ADB regression smoke test for Morphy Home <-> HomeSearchOverlay.
 # Requires an explicit adb serial: scripts/home_search_smoke.sh <serial>
 set -euo pipefail
 
@@ -128,9 +128,9 @@ adb_s shell am start -W -a android.intent.action.MAIN -c android.intent.category
 wait_pkg "$PKG"
 tap_node desc "$HOME_BAR_DESC"
 
-echo "[2/5] Verify HomeSearchPage and IME open"
-wait_node desc "Back" 30 >/dev/null || fail "HomeSearchPage did not open"
-wait_ime true || fail "IME did not open on HomeSearchPage"
+echo "[2/5] Verify HomeSearchOverlay and IME open"
+wait_node desc "Back" 30 >/dev/null || fail "HomeSearchOverlay did not open"
+wait_ime true || fail "IME did not open on HomeSearchOverlay"
 if dump_ui && find_node desc "Clear" >/dev/null 2>&1; then
   fail "Search contains an existing draft; leaving it intact"
 fi
@@ -150,7 +150,7 @@ wait_ime false || fail "IME stayed open after Back"
 
 echo "[4/5] Reopen search and launch Settings from app icon"
 tap_node desc "$HOME_BAR_DESC"
-wait_node desc "Back" 30 >/dev/null || fail "HomeSearchPage did not reopen"
+wait_node desc "Back" 30 >/dev/null || fail "HomeSearchOverlay did not reopen"
 adb_s shell input text "Settings"
 tap_node desc_bottom "Settings" 30
 wait_pkg "com.android.settings"

@@ -43,7 +43,7 @@ import bhupendra.morphy.device.SearchResults
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** Keep the strongest matches directly beneath the search field. */
+/** Keep the strongest matches at the top of the results. */
 @Composable
 fun SearchPanel(results: SearchResults, vm: HomeViewModel, themed: Boolean, canOpen: () -> Boolean, onDone: () -> Unit) {
     val scheme = MaterialTheme.colorScheme

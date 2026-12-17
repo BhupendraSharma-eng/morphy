@@ -16,6 +16,13 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.background
@@ -160,6 +167,17 @@ fun HomeScreen(
     var searching by remember { mutableStateOf(false) }
     var searchSession by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     var barSnapshot by remember { mutableStateOf("") }
+    val onLauncher = (vm.launcherCalm && !Demo.active) || vm.canvas.isEmpty()
+    // Only the render layer reads animated progress. Keep the pager out of the animation loop.
+    val blurSteps = remember(density) {
+        Array(7) { step ->
+            val radius = with(density) { step.dp.toPx() }
+            if (step == 0) null else BlurEffect(radius, radius, TileMode.Clamp)
+        }
+    }
+    val blurProgress = androidx.compose.animation.core.animateFloatAsState(
+        if (searching) 1f else 0f, MaterialTheme.motionScheme.fastEffectsSpec(), label = "Home search blur",
+    )
     val barText = if (searching) barSnapshot else vm.input
     fun closeSearch() {
         if (!searching) return
@@ -167,6 +185,7 @@ fun HomeScreen(
         pageFocus.clearFocus(force = true)
         pageKeyboard?.hide()
     }
+    LaunchedEffect(onLauncher) { if (!onLauncher) closeSearch() }
     LaunchedEffect(vm.keyboardDismissals) { closeSearch() }
     LaunchedEffect(pager) {
         var last = pager.targetPage
@@ -203,7 +222,9 @@ fun HomeScreen(
           bhupendra.morphy.Startup.mark("home composed")
           kotlinx.coroutines.delay(250); sidePages = 1
       }
-      androidx.compose.foundation.pager.HorizontalPager(pager, Modifier.fillMaxSize().then(if (searching) Modifier.clearAndSetSemantics { } else Modifier), userScrollEnabled = !searching, beyondViewportPageCount = sidePages) { page ->
+      androidx.compose.foundation.pager.HorizontalPager(pager, Modifier.fillMaxSize().graphicsLayer {
+          renderEffect = blurSteps[(blurProgress.value.coerceIn(0f, 1f) * blurSteps.lastIndex + 0.5f).toInt()]
+      }.then(if (searching) Modifier.clearAndSetSemantics { } else Modifier), userScrollEnabled = !searching, beyondViewportPageCount = sidePages) { page ->
         if (page == 0) { SpacesPage(vm, onAddWidget); return@HorizontalPager }
         if (page == 2) { ConversationsPage(vm, onDone = { pageScope.launch { pager.animateScrollToPage(HOME_PAGE) } }); return@HorizontalPager }
         Box(
@@ -224,7 +245,7 @@ fun HomeScreen(
             @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
             val typing = homeFocused && !searching && androidx.compose.foundation.layout.WindowInsets.isImeVisible
             val parked = vm.launcherCalm && !Demo.active
-            val showHome = parked || vm.canvas.isEmpty()
+            val showHome = onLauncher
             val offer = if (parked && barText.isEmpty()) vm.resumeOffer else null
             val clockExpanded = showHome && !typing && roomForClock
             androidx.compose.runtime.SideEffect { headerWasCompact.value = !clockExpanded }
@@ -346,7 +367,7 @@ fun HomeScreen(
                         onStop = { vm.graph.runtime.cancelWorkspace(it) },
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                     )
-                    IntentBar(vm, barText, hasMic, onOpenApps, workspace.phase, buttonsOnly) {
+                    IntentBar(vm, barText, showHome, hasMic, onOpenApps, workspace.phase, buttonsOnly) {
                         if (!searching && vm.drawer.value == 0f) {
                             barSnapshot = vm.input
                             searchSession++
@@ -387,7 +408,7 @@ fun HomeScreen(
                 scaleOut(motion.fastSpatialSpec(), targetScale = 0.96f, transformOrigin = anchor),
         ) {
             androidx.compose.runtime.key(searchSession) {
-                HomeSearchPage(vm, settings.themedIcons, ::closeSearch)
+                HomeSearchOverlay(vm, settings.themedIcons, ::closeSearch)
             }
         }
         PredictiveBackHandler(enabled = searching) { events ->
@@ -594,6 +615,7 @@ private fun Header(onOpenSettings: () -> Unit, onClear: () -> Unit, showClear: B
 private fun IntentBar(
     vm: HomeViewModel,
     barText: String,
+    onLauncher: Boolean,
     hasMic: () -> Boolean,
     onOpenApps: () -> Unit,
     workspacePhase: WorkspacePhase,
@@ -616,7 +638,7 @@ private fun IntentBar(
             Text(label, style = MaterialTheme.typography.labelLargeEmphasized, color = scheme.primary, modifier = Modifier.padding(start = 20.dp))
         }
 
-        // The draft is a preview. Only the search page owns an editable field.
+        // Home opens search. An active thread keeps its editor below the message list.
         Surface(
             shape = androidx.compose.foundation.shape.RoundedCornerShape(34.dp),
             color = scheme.surfaceContainerHighest,
@@ -645,23 +667,48 @@ private fun IntentBar(
                 ) { AgentOrb(orbMood, vm.voiceLevel, size = 44.dp) }
 
                 Spacer(Modifier.size(10.dp))
-                Box(Modifier.weight(1f).heightIn(min = 52.dp)
-                    .semantics { contentDescription = "Search apps and ask Morphy" }
-                    .clickable(onClickLabel = "Search", onClick = onSearch)
-                    .padding(vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
-                    val liveCaption by vm.graph.live.caption.collectAsState()
-                    Text(
-                        if (barText.isNotEmpty()) barText else
-                        if (handsFree) liveCaption.ifBlank { "Hands-free · tap the orb to end" }.let { c ->
-                            val usd by vm.graph.live.sessionUsd.collectAsState()
-                            if (usd >= 0.005) "$c  ·  ≈ \$${"%.2f".format(usd)}" else c
-                        }
-                        else if (vm.mood == AgentMood.Listening) "Go ahead, I'm listening"
-                        else if (!vm.graph.settings.state.collectAsState().value.aiEnabled) "Open an app, call, set an alarm…"
-                        else "What do you want to do?",
-                        style = MaterialTheme.typography.bodyLarge, color = scheme.onSurfaceVariant,
-                        maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                if (!onLauncher) {
+                    BasicTextField(
+                        value = vm.input,
+                        onValueChange = { vm.input = it },
+                        modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
+                        cursorBrush = SolidColor(scheme.primary),
+                        maxLines = 5,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = {
+                            if (!busy && vm.input.isNotBlank()) vm.submit()
+                        }),
+                        decorationBox = { editor ->
+                            Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
+                                if (vm.input.isEmpty()) Text(
+                                    "Message Morphy", style = MaterialTheme.typography.bodyLarge,
+                                    color = scheme.onSurfaceVariant,
+                                )
+                                editor()
+                            }
+                        },
                     )
+                } else {
+                    Box(Modifier.weight(1f).heightIn(min = 52.dp)
+                        .semantics { contentDescription = "Search apps and ask Morphy" }
+                        .clickable(onClickLabel = "Search", onClick = onSearch)
+                        .padding(vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
+                        val liveCaption by vm.graph.live.caption.collectAsState()
+                        Text(
+                            if (barText.isNotEmpty()) barText else
+                            if (handsFree) liveCaption.ifBlank { "Hands-free · tap the orb to end" }.let { c ->
+                                val usd by vm.graph.live.sessionUsd.collectAsState()
+                                if (usd >= 0.005) "$c  ·  ≈ \$${"%.2f".format(usd)}" else c
+                            }
+                            else if (vm.mood == AgentMood.Listening) "Go ahead, I'm listening"
+                            else if (!vm.graph.settings.state.collectAsState().value.aiEnabled) "Open an app, call, set an alarm…"
+                            else "What do you want to do?",
+                            style = MaterialTheme.typography.bodyLarge, color = scheme.onSurfaceVariant,
+                            maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    }
+
                 }
 
                 Spacer(Modifier.size(12.dp))   // breathing room between the text and the button
