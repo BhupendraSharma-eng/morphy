@@ -23,6 +23,15 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import android.view.KeyEvent
 import bhupendra.morphy.core.agent.Risk
+import bhupendra.morphy.core.intents.AlarmRequest
+import bhupendra.morphy.core.intents.MediaEffect
+import bhupendra.morphy.core.intents.MediaVerb
+import bhupendra.morphy.core.intents.TimerRequest
+import bhupendra.morphy.core.intents.decideAlarm
+import bhupendra.morphy.core.intents.exactInt
+import bhupendra.morphy.core.intents.formatWhen
+import bhupendra.morphy.core.intents.resolveMedia
+import bhupendra.morphy.core.intents.timerFromParts
 import bhupendra.morphy.core.operator.shortcutDestinationVerified
 import bhupendra.morphy.operator.declaredShortcutPackage
 import bhupendra.morphy.core.agent.SchemaBuilder
@@ -92,8 +101,22 @@ class DeviceTools(
     // ---- Tools -------------------------------------------------------------------------------------
 
     val openApp = tool("open_app", "Opening", "Open an installed app by name or package. Fuzzy names are fine.", Risk.Act,
-        listOf("app"), { string("app", "App name or package, e.g. 'spotify'") }) { a ->
-        val e = catalog.resolve(a.s("app").orEmpty()) ?: return@tool ToolOutcome("No installed app matches '${a.s("app")}'.")
+        listOf("app"), {
+            string("app", "App name or package, e.g. 'spotify'")
+            string("remember", "Query to remember this pick under. Does not change Android's default app.")
+        }) { a ->
+        val name = a.s("app").orEmpty()
+        val exact = catalog.exactMatches(name)
+        val e = catalog.resolve(name)
+        if (e == null) {
+            if (exact.size > 1) return@tool ToolOutcome(
+                "Several apps match '$name'. I didn't open one, and I didn't change the Android default.\n" +
+                    exact.joinToString("\n") { "${it.label} (${it.pkg})" },
+            )
+            return@tool ToolOutcome("No installed app matches '$name'.")
+        }
+        // A pick Morphy remembers for this query. Android's default camera (or any other default) is left alone.
+        a.s("remember")?.let { catalog.habits.recordPick(it, catalog.hitKey(e)) }
         if (withContext(Dispatchers.Main) { catalog.launch(e) }) ToolOutcome("Opened ${e.label}.") else ToolOutcome("Couldn't open ${e.label}.")
     }
 
@@ -112,8 +135,9 @@ class DeviceTools(
         params = {
             integer("minutes", "Minutes"); integer("seconds", "Extra seconds"); string("label", "What it's for")
         }) { a ->
-        val secs = ((a.n("minutes") ?: 0.0) * 60 + (a.n("seconds") ?: 0.0)).roundToInt()
-        if (secs <= 0) return@tool ToolOutcome("Error: timer length must be positive.")
+        val parsed = timerFromParts(a.n("minutes") ?: 0.0, a.n("seconds") ?: 0.0)
+        val secs = (parsed as? TimerRequest.Start)?.seconds
+            ?: return@tool ToolOutcome((parsed as? TimerRequest.Rejected)?.message ?: "That isn't a real timer length, so I didn't start one.")
         val ok = start(Intent(AlarmClock.ACTION_SET_TIMER)
             .putExtra(AlarmClock.EXTRA_LENGTH, secs)
             .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
@@ -126,20 +150,28 @@ class DeviceTools(
             Block.Metric(pretty, a.s("label") ?: "Countdown started"), tone = Tone.Tertiary))
     }
 
-    val alarm = tool("set_alarm", "Setting an alarm", "Set an alarm at a time of day (24h).", Risk.Act,
+    val alarm = tool("set_alarm", "Setting an alarm", "Set an alarm at a 24-hour time. today or tomorrow is honored only when that is the clock's next ring; the hour is never moved to force a match.", Risk.Act,
         listOf("hour", "minute"), {
             integer("hour", "0-23"); integer("minute", "0-59"); string("label", "Optional label")
+            string("day", "today or tomorrow, optional")
         }) { a ->
-        val h = a.n("hour")?.toInt() ?: return@tool ToolOutcome("Error: hour required")
-        val m = a.n("minute")?.toInt() ?: 0
-        val ok = start(Intent(AlarmClock.ACTION_SET_ALARM)
-            .putExtra(AlarmClock.EXTRA_HOUR, h).putExtra(AlarmClock.EXTRA_MINUTES, m)
-            .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-            .apply { a.s("label")?.let { putExtra(AlarmClock.EXTRA_MESSAGE, it) } })
-        val t = "%02d:%02d".format(h, m)
-        if (ok) catalog.habits.recordAlarm(h, m)   // so "Alarm for <your usual time>" can be suggested at night
-        if (!ok) ToolOutcome("No clock app can set alarms.")
-        else ToolOutcome("Alarm set for $t.", card("⏰", "Alarm set", Block.Metric(t, a.s("label") ?: "Wake up"), tone = Tone.Secondary))
+        val h = a.n("hour")?.let(::exactInt) ?: return@tool ToolOutcome("That isn't a clock time, so I didn't set an alarm.")
+        val m = if ("minute" in a) a.n("minute")?.let(::exactInt) ?: return@tool ToolOutcome("That isn't a clock time, so I didn't set an alarm.") else 0
+        when (val decision = decideAlarm(h, m, a.s("day"), java.time.LocalDateTime.now())) {
+            is AlarmRequest.Set -> {
+                val ok = start(Intent(AlarmClock.ACTION_SET_ALARM)
+                    .putExtra(AlarmClock.EXTRA_HOUR, decision.hour).putExtra(AlarmClock.EXTRA_MINUTES, decision.minute)
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                    .apply { a.s("label")?.let { putExtra(AlarmClock.EXTRA_MESSAGE, it) } })
+                val t = formatWhen(decision.at)
+                if (ok) catalog.habits.recordAlarm(decision.hour, decision.minute)
+                if (!ok) ToolOutcome("No clock app can set alarms.")
+                else ToolOutcome("Alarm set for $t.", card("⏰", "Alarm set", Block.Metric(t, a.s("label") ?: "Wake up"), tone = Tone.Secondary))
+            }
+            is AlarmRequest.Rejected -> ToolOutcome(decision.message)
+            is AlarmRequest.Confirm -> ToolOutcome(decision.message)
+            AlarmRequest.None -> ToolOutcome("That isn't a clock time, so I didn't set an alarm.")
+        }
     }
 
     val flashlight = tool("flashlight", "Flashlight", "Turn the flashlight on or off.", Risk.Act,
@@ -171,16 +203,24 @@ class DeviceTools(
                 { ToolOutcome("Couldn't change that volume (Do Not Disturb may block it).") })
     }
 
-    val media = tool("media_control", "Controlling playback", "Control whatever is playing.", Risk.Act,
-        listOf("action"), { string("action", "Command", listOf("play_pause", "next", "previous")) }) { a ->
-        val code = when (a.s("action")) {
-            "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
-            "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
-            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+    val media = tool("media_control", "Controlling playback", "Play, pause, resume, stop, next or previous. Pause never resumes, and stop never toggles.", Risk.Act,
+        listOf("action"), { string("action", "Command", listOf("play", "pause", "resume", "stop", "next", "previous")) }) { a ->
+        when (val effect = resolveMedia(a.s("action"), audio.isMusicActive)) {
+            is MediaEffect.Key -> {
+                val code = when (effect.verb) {
+                    MediaVerb.Play -> KeyEvent.KEYCODE_MEDIA_PLAY
+                    MediaVerb.Pause -> KeyEvent.KEYCODE_MEDIA_PAUSE
+                    MediaVerb.Stop -> KeyEvent.KEYCODE_MEDIA_STOP
+                    MediaVerb.Next -> KeyEvent.KEYCODE_MEDIA_NEXT
+                    MediaVerb.Previous -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                }
+                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+                ToolOutcome("Sent ${effect.verb.name.lowercase()}.")
+            }
+            is MediaEffect.Unchanged -> ToolOutcome(effect.message)
+            is MediaEffect.Rejected -> ToolOutcome(effect.message)
         }
-        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
-        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
-        ToolOutcome("Sent ${a.s("action") ?: "play_pause"}.")
     }
 
     val playMedia = tool("play_media", "Playing", "Start playing a song, artist, album, playlist, genre or mood " +

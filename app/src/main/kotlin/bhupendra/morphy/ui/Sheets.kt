@@ -20,6 +20,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -37,7 +38,12 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import bhupendra.morphy.core.continuity.SenseAction
+import bhupendra.morphy.core.continuity.assistantHandsFreeExplanation
+import bhupendra.morphy.core.continuity.permissionsSummary
 import bhupendra.morphy.data.Brain
+import bhupendra.morphy.ui.continuity.PermissionsPage
+import bhupendra.morphy.ui.continuity.readSenseFacts
 import kotlinx.coroutines.launch
 
 /** The pages of Settings: a short home list, then one focused page per area. */
@@ -61,10 +67,23 @@ fun SettingsSheet(
     val s by store.state.collectAsState()
     val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
+    val context = androidx.compose.ui.platform.LocalContext.current
     var page by remember(openVoice) { mutableStateOf<SettingsPage?>(if (openVoice) SettingsPage.Voice else null) }
-    androidx.activity.compose.BackHandler(enabled = page != null) { page = null }
+    val accessEpoch = vm.accessEpoch
+    val access = remember(accessEpoch, page) { readSenseFacts(context) }
+    // Hide the composer keyboard on the way in, and again when Back returns to the list.
+    LaunchedEffect(page) { vm.dismissKeyboard() }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        // The sheet's own back press closes it. On a subpage that handler is off so Back can return to the list.
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = page == null),
+    ) {
+        androidx.activity.compose.BackHandler(enabled = page != null) {
+            page = null
+            vm.dismissKeyboard()
+        }
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).navigationBarsPadding()
                 .padding(bottom = 24.dp),
@@ -73,7 +92,7 @@ fun SettingsSheet(
             val current = page
             if (current == null) {
                 Text("Settings", style = MaterialTheme.typography.headlineMediumEmphasized)
-                SettingsHome(vm, s, onOpen = { page = it }, onOpenActivity = onOpenActivity)
+                SettingsHome(vm, s, access, onOpen = { page = it }, onOpenActivity = onOpenActivity)
             } else {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     androidx.compose.material3.IconButton(onClick = { page = null }) {
@@ -84,7 +103,7 @@ fun SettingsSheet(
                 when (current) {
                     SettingsPage.You -> YouPage(vm)
                     SettingsPage.Brain -> BrainPage(vm, onRequestPermission)
-                    SettingsPage.Voice -> VoicePage(vm)
+                    SettingsPage.Voice -> VoicePage(vm, access)
                     SettingsPage.Usage -> UsagePage(vm)
                     SettingsPage.Autonomy -> {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -98,17 +117,18 @@ fun SettingsSheet(
                     }
                     SettingsPage.AutoReplies -> AutoRepliesPage(vm, onRequestPermission)
                     SettingsPage.Look -> LookPage(vm)
-                    SettingsPage.Permissions -> FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SenseButton("🔔 Notifications", onGrantNotifications)
-                        SenseButton("📇 Contacts") { onRequestPermission(android.Manifest.permission.READ_CONTACTS) }
-                        SenseButton("🎙️ Microphone") { onRequestPermission(android.Manifest.permission.RECORD_AUDIO) }
-                        SenseButton("📊 Usage access") { vm.perform(bhupendra.morphy.core.surface.Action.RequestPermission(bhupendra.morphy.device.DeviceTools.PERMISSION_USAGE)) }
-                        SenseButton("🏠 Make default home", onMakeDefault)
-                        val ctx = androidx.compose.ui.platform.LocalContext.current
-                        SenseButton("✨ Make Morphy your assistant") {
-                            // The assistant role can't be requested in-app; this opens Default apps > Digital assistant.
-                            runCatching { ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS)
-                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                    SettingsPage.Permissions -> PermissionsPage(access) { action ->
+                        vm.dismissKeyboard()
+                        when (action) {
+                            SenseAction.AllowNotifications -> onGrantNotifications()
+                            SenseAction.AllowContacts -> onRequestPermission(android.Manifest.permission.READ_CONTACTS)
+                            SenseAction.AllowMicrophone -> onRequestPermission(android.Manifest.permission.RECORD_AUDIO)
+                            SenseAction.AllowUsage -> vm.perform(bhupendra.morphy.core.surface.Action.RequestPermission(bhupendra.morphy.device.DeviceTools.PERMISSION_USAGE))
+                            SenseAction.RequestHome -> onMakeDefault()
+                            SenseAction.ChooseAssistant -> runCatching {
+                                context.startActivity(android.content.Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS)
+                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                            }
                         }
                     }
                     SettingsPage.About -> {
@@ -126,7 +146,13 @@ fun SettingsSheet(
 
 /** The settings home: the AI switch, money at a glance, then the pages grouped by what you'd go there for. */
 @Composable
-private fun SettingsHome(vm: HomeViewModel, s: bhupendra.morphy.data.MorphySettings, onOpen: (SettingsPage) -> Unit, onOpenActivity: () -> Unit) {
+private fun SettingsHome(
+    vm: HomeViewModel,
+    s: bhupendra.morphy.data.MorphySettings,
+    access: bhupendra.morphy.core.continuity.SenseFacts,
+    onOpen: (SettingsPage) -> Unit,
+    onOpenActivity: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
     // Master switch: off = a plain launcher that never calls a model and works fully offline.
@@ -145,7 +171,7 @@ private fun SettingsHome(vm: HomeViewModel, s: bhupendra.morphy.data.MorphySetti
     val rules by vm.graph.rules.rules.collectAsState()
     Group("Your assistant") {
         NavRow(SettingsPage.Brain, if (s.aiReady) "${s.brain.label} · ${s.model}" else "Not connected", onOpen)
-        NavRow(SettingsPage.Voice, if (s.googleApiKey.isBlank()) "Add a Google AI key for voice" else "Voice ${s.ttsVoice} · hold the orb for hands-free", onOpen)
+        NavRow(SettingsPage.Voice, if (s.googleApiKey.isBlank()) "Add a Google AI key for voice" else "Tap to dictate · hold for hands-free", onOpen)
         NavRow(SettingsPage.Autonomy, s.autonomy.label, onOpen)
         NavRow(SettingsPage.You, (s.userName.ifBlank { "Your name" }) + " · " + plural(s.memories.size, "memory", "memories"), onOpen)
     }
@@ -164,7 +190,7 @@ private fun SettingsHome(vm: HomeViewModel, s: bhupendra.morphy.data.MorphySetti
     }
     Group("Phone") {
         NavRow(SettingsPage.Look, "Icons, double-tap to sleep, hidden apps", onOpen)
-        NavRow(SettingsPage.Permissions, "Notifications, contacts, mic, default home, assistant", onOpen)
+        NavRow(SettingsPage.Permissions, permissionsSummary(access), onOpen)
     }
     Group("Morphy") {
         NavRow(SettingsPage.Usage, "${usd(usage.allTime.usd)} so far · ${usd(usage.thisMonth.usd)} this month · ${plural(usage.allTime.calls, "call", "calls")}", onOpen)
@@ -285,7 +311,7 @@ private fun BrainPage(vm: HomeViewModel, onRequestPermission: (String) -> Unit) 
 }
 
 @Composable
-private fun VoicePage(vm: HomeViewModel) {
+private fun VoicePage(vm: HomeViewModel, access: bhupendra.morphy.core.continuity.SenseFacts) {
     val store = vm.graph.settings
     val s by store.state.collectAsState()
     val scope = rememberCoroutineScope()
@@ -326,7 +352,9 @@ private fun VoicePage(vm: HomeViewModel) {
                 }
             }
         }
-        Text("Hold the orb on home to start hands-free; say “bye” or tap the orb to end.",
+        Text(assistantHandsFreeExplanation(access.assistantRoleHeld, access.assistantRoleAvailable),
+            style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+        Text("Say “bye” or tap the orb to end a hands-free conversation. Opening this page leaves the microphone off.",
             style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
     }
 }

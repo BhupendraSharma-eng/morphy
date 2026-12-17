@@ -14,6 +14,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -46,8 +48,12 @@ class MainActivity : ComponentActivity() {
         if (!granted) vm.canvas += CanvasItem.Notice("No worries — you can allow it later in settings.", error = false)
         vm.refreshGlance()
         vm.graph.onboarding.refresh()
+        vm.noteAccessMayHaveChanged()
     }
-    private val askRole = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { vm.graph.onboarding.refresh() }
+    private val askRole = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        vm.graph.onboarding.refresh()
+        vm.noteAccessMayHaveChanged()
+    }
 
     /** Home follows the wallpaper, not the system theme: light text and icons on dark wallpapers, and vice versa. */
     private var wallpaperDark by mutableStateOf(true)
@@ -85,12 +91,19 @@ class MainActivity : ComponentActivity() {
                     vm = vm,
                     hasMic = { checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED },
                     onOpenApps = { vm.drawer.open() },
-                    onOpenSettings = { showSettings = true },
+                    onOpenSettings = { vm.dismissKeyboard(); showSettings = true },
                 )
+                val focus = LocalFocusManager.current
+                val keyboard = LocalSoftwareKeyboardController.current
+                androidx.compose.runtime.LaunchedEffect(vm.keyboardDismissals) {
+                    if (vm.keyboardDismissals == 0) return@LaunchedEffect
+                    focus.clearFocus(force = true)
+                    keyboard?.hide()
+                }
                 if (showSettings) SettingsSheet(
                     vm,
                     openVoice = sheet == Sheet.Voice,
-                    onDismiss = { showSettings = false },
+                    onDismiss = { showSettings = false; vm.dismissKeyboard() },
                     onGrantNotifications = ::openNotificationAccess,
                     onRequestPermission = { askPermission.launch(it) },
                     onMakeDefault = ::requestHomeRole,
@@ -125,7 +138,7 @@ class MainActivity : ComponentActivity() {
                             else -> askPermission.launch(e.permission)
                         }
                         is UiEvent.StartActivity -> runCatching { startActivity(e.intent) }
-                        UiEvent.OpenSettings -> showSettings = true
+                        UiEvent.OpenSettings -> { vm.dismissKeyboard(); showSettings = true }
                         UiEvent.OpenApps -> vm.drawer.open()
                         UiEvent.OpenActivity -> { showSettings = false; showActivity = true }
                         UiEvent.NeedMicPermission -> askPermission.launch(Manifest.permission.RECORD_AUDIO)
@@ -190,8 +203,16 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    override fun onPause() {
+        hideIme()
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        // Returning from an app or a system screen must not pop the keyboard back up.
+        hideIme()
+        vm.noteAccessMayHaveChanged()
         bhupendra.morphy.assist.AssistBridge.takeShare()?.let { vm.perform(it) }
         vm.refreshHabits()   // also redraws the glance
         vm.graph.media.start()   // live media sessions (needs notification access)
@@ -231,6 +252,14 @@ class MainActivity : ComponentActivity() {
             vm.appMenu = null
             vm.onHome()
         }
+    }
+
+    private fun hideIme() {
+        val imm = getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        val focused = currentFocus
+        imm?.hideSoftInputFromWindow((focused ?: window.decorView).windowToken, 0)
+        focused?.clearFocus()
+        vm.dismissKeyboard()
     }
 
     private fun openNotificationAccess() {

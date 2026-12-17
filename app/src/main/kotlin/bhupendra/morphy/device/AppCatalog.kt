@@ -26,7 +26,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import java.text.Normalizer
+import bhupendra.morphy.core.intents.AppHit
+import bhupendra.morphy.core.intents.LabeledApp
+import bhupendra.morphy.core.intents.distinguishingLabels
+import bhupendra.morphy.core.intents.keepForeignShortcut
+import bhupendra.morphy.core.intents.preferredId
+import bhupendra.morphy.core.intents.rankApps
 
 data class AppEntry(
     val label: String,
@@ -34,8 +39,10 @@ data class AppEntry(
     val component: ComponentName,
     val user: UserHandle,
     internal val info: LauncherActivityInfo,
+    /** Name used for matching. Stays "Camera" when [label] is "Camera · Motorola". */
+    val matchName: String = label,
 ) {
-    internal val norm = normalize(label)
+    internal val norm = normalize(matchName)
     internal val words = norm.split(' ', '-', '.', '_').filter { it.isNotEmpty() }
     val key: String get() = "${component.flattenToShortString()}#${user.hashCode()}"
 }
@@ -82,8 +89,7 @@ object LaunchOrigin {
     }
 }
 
-internal fun normalize(s: String): String =
-    Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD).replace(Regex("\\p{Mn}+"), "").trim()
+internal fun normalize(s: String): String = bhupendra.morphy.core.intents.normalizeLabel(s)
 
 /** An app shortcut ("New chat", "Scan QR"…) — searchable and launchable like an app. */
 data class ShortcutEntry(val label: String, val app: AppEntry, internal val info: ShortcutInfo) {
@@ -119,8 +125,25 @@ class AppCatalog(private val context: Context, private val scope: CoroutineScope
     }
 
     private fun publish() {
-        _apps.value = everything.filterNot(::isHidden)
-        _hidden.value = everything.filter(::isHidden)
+        val visible = distinguished(everything.filterNot(::isHidden))
+        _apps.value = visible
+        _hidden.value = distinguished(everything.filter(::isHidden))
+        val byKey = visible.associateBy { it.key }
+        if (_shortcuts.value.isNotEmpty()) {
+            _shortcuts.value = _shortcuts.value.mapNotNull { s ->
+                val app = byKey[s.app.key] ?: return@mapNotNull null
+                if (app == s.app) s else s.copy(app = app)
+            }
+        }
+    }
+
+    /** Shared labels such as two "Camera" apps get a package qualifier. The spoken name stays the original label. */
+    private fun distinguished(apps: List<AppEntry>): List<AppEntry> {
+        val shown = distinguishingLabels(apps.map { LabeledApp(it.key, it.matchName, it.pkg) })
+        return apps.map { e ->
+            val label = shown[e.key] ?: return@map e
+            if (label == e.label) e else e.copy(label = label)
+        }
     }
 
     init {
@@ -150,7 +173,7 @@ class AppCatalog(private val context: Context, private val scope: CoroutineScope
                 if (list != null) {
                     everything = list
                     publish()
-                    _shortcuts.value = runCatching { loadShortcuts(list) }.getOrDefault(_shortcuts.value)
+                    _shortcuts.value = runCatching { loadShortcuts(_apps.value) }.getOrDefault(_shortcuts.value)
                     return@launch
                 }
                 kotlinx.coroutines.delay(1500L * (attempt + 1))
@@ -183,7 +206,12 @@ class AppCatalog(private val context: Context, private val scope: CoroutineScope
     fun searchShortcuts(query: String, limit: Int = 4): List<ShortcutEntry> {
         val q = normalize(query)
         if (q.length < 2) return emptyList()
-        return _shortcuts.value.filter { it.norm.contains(q) || (normalize(it.app.label).startsWith(q) && q.length >= 3) }
+        val exactNames = _apps.value.filter { it.norm == q }.map { it.matchName }.toSet()
+        return _shortcuts.value.filter { s ->
+            // An exact app name wins over a shortcut from a different app ("Camera" vs Photos' camera shortcut).
+            keepForeignShortcut(q, s.app.matchName, exactNames) &&
+                (s.norm.contains(q) || (s.app.norm.startsWith(q) && q.length >= 3))
+        }
             .sortedWith(compareByDescending<ShortcutEntry> { it.norm.startsWith(q) }.thenByDescending { launches(it.app) })
             .take(limit)
     }
@@ -197,7 +225,7 @@ class AppCatalog(private val context: Context, private val scope: CoroutineScope
         val g = normalize(goal)
         val words = g.split(' ').filter { it.length >= 3 }.toSet()
         if (words.isEmpty()) return emptyList()
-        val namedApps = _apps.value.filter { a -> normalize(a.label).let { it.length >= 3 && g.contains(it) } }.map { it.key }.toSet()
+        val namedApps = _apps.value.filter { a -> a.norm.let { it.length >= 3 && (g.contains(it) || g.contains(normalize(a.label))) } }.map { it.key }.toSet()
         return _shortcuts.value.mapNotNull { s ->
             val labelWords = s.norm.split(' ').filter { it.length >= 3 }
             val hits = labelWords.count { w -> words.any { it == w || (w.length >= 4 && it.startsWith(w)) || (it.length >= 4 && w.startsWith(it)) } }
@@ -232,46 +260,48 @@ class AppCatalog(private val context: Context, private val scope: CoroutineScope
     private fun launches(e: AppEntry) = prefs.getInt(e.pkg, 0)
 
     /**
-     * Fuzzy search: prefix > word-prefix > acronym > substring > subsequence. Within a tier, apps you use more (around
-     * this time of day) come first; and what you picked for this exact query before can jump a tier, so it learns.
+     * Exact spoken names come first, ahead of prefixes and heavier-used lookalikes. Usage and earlier picks
+     * only reorder apps inside one tier, so a favourite "Camera FX" cannot outrank an app named Camera.
      */
     fun search(query: String, limit: Int = 12): List<AppEntry> {
         val q = normalize(query)
         if (q.isEmpty()) return emptyList()
-        return _apps.value.mapNotNull { e -> score(e, q)?.let { e to it + habits.pickBoost(q, hitKey(e)) } }
-            .sortedWith(compareByDescending<Pair<AppEntry, Double>> { it.second }.thenByDescending { launches(it.first) })
-            .take(limit).map { it.first }
+        val byKey = _apps.value.associateBy { it.key }
+        val hits = _apps.value.flatMap { e ->
+            val hit = AppHit(e.key, e.matchName, usage = habits.appWeight(e.pkg), picks = habits.pickBoost(q, hitKey(e)), launches = launches(e))
+            if (normalize(e.label) == e.norm) listOf(hit) else listOf(hit, hit.copy(spokenName = e.label))
+        }
+        return rankApps(q, hits).mapNotNull { byKey[it.id] }.take(limit)
     }
 
     /** The key [Habits.recordPick] remembers an app result under. */
     fun hitKey(e: AppEntry) = "a:" + e.key
 
-    private fun score(e: AppEntry, q: String): Double? {
-        val n = e.norm
-        val boost = habits.appWeight(e.pkg) * 1.5
-        return when {
-            n == q -> 10.0
-            n.startsWith(q) -> 8.0 + boost
-            e.words.any { it.startsWith(q) } -> 6.0 + boost
-            q.length >= 2 && e.words.joinToString("") { it.take(1) }.startsWith(q) -> 5.0 + boost
-            n.contains(q) -> 4.0 + boost
-            q.length >= 3 && isSubsequence(q, n.replace(" ", "")) -> 2.0 + boost
-            else -> null
-        }
-    }
-
-    private fun isSubsequence(q: String, s: String): Boolean {
-        var i = 0
-        for (c in s) if (i < q.length && c == q[i]) i++
-        return i == q.length
-    }
-
-    /** Resolves "spotify", "com.spotify.music" or "Spotify Music" to an installed app. */
+    /**
+     * Resolves a package, a unique spoken name, or a name this person already picked.
+     * Two apps with the same name stay unresolved until that pick exists. Usage is not a pick,
+     * and nothing here changes Android's default app.
+     */
     fun resolve(nameOrPackage: String): AppEntry? {
         val apps = _apps.value
-        return apps.firstOrNull { it.pkg == nameOrPackage }
-            ?: apps.firstOrNull { it.norm == normalize(nameOrPackage) }
-            ?: search(nameOrPackage, 1).firstOrNull()
+        apps.firstOrNull { it.pkg == nameOrPackage }?.let { return it }
+        val exact = exactMatches(nameOrPackage)
+        if (exact.size == 1) return exact[0]
+        if (exact.size > 1) {
+            val q = normalize(nameOrPackage)
+            val id = preferredId(exact.map { it.key }) { key -> habits.pickBoost(q, "a:$key") }
+            return exact.firstOrNull { it.key == id }
+        }
+        return search(nameOrPackage, 1).firstOrNull()
+    }
+
+    /** Every visible app whose spoken name or distinguishing label is exactly [name]. */
+    fun exactMatches(name: String): List<AppEntry> {
+        val q = normalize(name)
+        if (q.isEmpty()) return emptyList()
+        val ranked = search(name, 24).filter { it.norm == q || normalize(it.label) == q }
+        if (ranked.isNotEmpty()) return ranked
+        return _apps.value.filter { it.norm == q || normalize(it.label) == q }
     }
 
     private val audioApps = HashMap<String, Boolean>()

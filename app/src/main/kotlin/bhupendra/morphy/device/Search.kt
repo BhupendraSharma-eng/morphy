@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.ContactsContract
 import android.provider.Settings
+import bhupendra.morphy.core.intents.keepForeignShortcut
 
 /** One row in the instant-search panel. */
 sealed interface Hit {
@@ -69,8 +70,13 @@ class UniversalSearch(private val context: Context, private val catalog: AppCata
         val apps = catalog.search(q, 8)
         val people = if (q.length >= 2 && hasContacts) contacts(q) else emptyList()
         val peopleNames = people.map { normalize(it.name) }.toSet()
+        val exactApps = apps.filter { it.norm == q }.map { it.matchName }.toSet()
         // Phone/Contacts publish starred people as shortcuts; the contact row (with call/message) covers them.
-        val shortcuts = catalog.searchShortcuts(q, 4).filterNot { it.norm in peopleNames }.take(3)
+        // An exact app match also hides shortcuts from other apps, so "camera" is the camera apps.
+        val shortcuts = catalog.searchShortcuts(q, 4)
+            .filter { keepForeignShortcut(q, it.app.matchName, exactApps) }
+            .filterNot { it.norm in peopleNames }
+            .take(3)
         // Apps (e.g. Settings itself) often publish the same destinations as shortcuts — show each once.
         val shortcutLabels = shortcuts.map { it.norm }.toSet()
         val hits = buildList {

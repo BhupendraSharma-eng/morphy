@@ -6,6 +6,7 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,10 +15,16 @@ import bhupendra.morphy.data.CanvasItem
 import bhupendra.morphy.data.CrashReporter
 import bhupendra.morphy.data.Onboarding
 import bhupendra.morphy.agent.Busy
+import bhupendra.morphy.core.continuity.ContinuityEffect
+import bhupendra.morphy.core.continuity.ContinuityEvent
+import bhupendra.morphy.core.continuity.ResumeOffer
+import bhupendra.morphy.core.continuity.resumeOffer
 import bhupendra.morphy.core.surface.Action
 import bhupendra.morphy.core.surface.Block
 import bhupendra.morphy.core.surface.Surface
 import bhupendra.morphy.core.surface.Tone
+import bhupendra.morphy.ui.continuity.LiveDrafts
+import bhupendra.morphy.ui.continuity.peekConversationId
 import bhupendra.morphy.device.AppEntry
 import bhupendra.morphy.device.Network
 import bhupendra.morphy.device.NotificationFeed
@@ -69,7 +76,26 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     val entered: MutableSet<String> = HashSet<String>().apply { graph.canvas.items.forEach { add(it.key) } }
     var mood by mutableStateOf<AgentMood>(AgentMood.Idle)
         private set
-    var input by mutableStateOf("")
+    private val drafts = LiveDrafts(peekConversationId(app) ?: bhupendra.morphy.core.continuity.UNSAVED_CONVERSATION)
+    /**
+     * Composer text. Home parks the exact draft for this conversation and shows an empty field;
+     * [reopenParkedThread] or resuming that conversation puts it back and does not send it.
+     */
+    var input: String
+        get() = drafts.model.visibleDraft
+        set(value) { drafts.dispatch(ContinuityEvent.Edit(value)) }
+    /**
+     * Home collapsed the open thread into [resumeOffer]. The canvas and any running task are unchanged;
+     * the home screen should show the clock and that offer instead of the thread.
+     */
+    val launcherCalm: Boolean get() = drafts.model.parked
+    val resumeOffer: ResumeOffer? get() = resumeOffer(drafts.model, parkedTitle(), parkedThreadHasContent())
+    /** Bumped when the keyboard should hide and stay hidden until the user taps a field. */
+    var keyboardDismissals by mutableIntStateOf(0)
+        private set
+    /** Bumped when a grant or role may have changed, so settings can show the current status. */
+    var accessEpoch by mutableIntStateOf(0)
+        private set
     var voiceLevel by mutableFloatStateOf(0f)
         private set
     var glance by mutableStateOf<Surface?>(null)
@@ -222,7 +248,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         if (text.isEmpty()) return
         val spoken = voiceTurn.also { voiceTurn = false }
         if (!spoken) graph.speech.stop()   // typing cuts Morphy off too
-        input = ""
+        drafts.dispatch(ContinuityEvent.Submitted)
         // The same text twice within a moment (keyboard Send + Enter, or a double tap) is one request, not two.
         val now = android.os.SystemClock.uptimeMillis()
         lastSubmit?.let { (t, at) -> if (t == text && now - at < 1500) return }
@@ -276,6 +302,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         graph.catalog.habits.recordTask(text)
         viewModelScope.launch {
             graph.conversations.beforeAsk()
+            syncConversation()
             graph.runtime.ask(text, provider, speak = if (spoken) { said -> speakIfVoice(said) } else null)
         }
     }
@@ -292,10 +319,14 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         when (action) {
             is Action.Say -> submit(action.text)
             is Action.Launch -> {
+                dismissKeyboard()
                 val e = graph.catalog.resolve(action.app)
                 if (e == null || !graph.catalog.launch(e)) canvas += CanvasItem.Notice("Couldn't find ${action.app}", error = true)
             }
-            is Action.OpenUrl -> send(UiEvent.StartActivity(Intent(Intent.ACTION_VIEW, Uri.parse(action.url))))
+            is Action.OpenUrl -> {
+                dismissKeyboard()
+                send(UiEvent.StartActivity(Intent(Intent.ACTION_VIEW, Uri.parse(action.url))))
+            }
             is Action.RunTool -> if (action.name == Onboarding.INTERNAL_TOOL) {
                 val args = runCatching { json.parseToJsonElement(action.argsJson) as JsonObject }.getOrNull()
                 (args?.get("skip") as? kotlinx.serialization.json.JsonPrimitive)?.content?.let(graph.onboarding::skip)
@@ -312,10 +343,10 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 val opened = pi != null && PendingIntents.sendFromForeground(getApplication(), pi)
                 if (!opened) graph.catalog.resolve(action.app)?.let(graph.catalog::launch)
             }
-            Action.OpenSettings -> send(UiEvent.OpenSettings)
+            Action.OpenSettings -> { dismissKeyboard(); send(UiEvent.OpenSettings) }
             is Action.OpenPage -> when (action.page.lowercase()) {
                 "activity", "ledger", "log" -> send(UiEvent.OpenActivity)
-                "settings" -> send(UiEvent.OpenSettings)
+                "settings" -> { dismissKeyboard(); send(UiEvent.OpenSettings) }
                 "apps" -> send(UiEvent.OpenApps)
                 "spaces", "later" -> showSpaces()
             }
@@ -346,8 +377,12 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         // Not stop(): if the agent is mid-task it keeps working in the background, in its own conversation.
         if (mood is AgentMood.Listening) stopListening()
         entered.remove("glance")   // the glance gets its entrance again when it comes back
+        applyContinuity(drafts.dispatch(ContinuityEvent.ManualClear))
         if (Demo.active) { canvas.clear(); return }
-        viewModelScope.launch { graph.conversations.startNew() }
+        viewModelScope.launch {
+            graph.conversations.startNew()
+            syncConversation()
+        }
     }
 
     /** Bumped to play the shape shower on home (the "bhupendra" easter egg). */
@@ -369,12 +404,23 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Pick up an old conversation where it left off, then go back to the home page. */
     fun resumeConversation(id: String) {
-        if (mood is AgentMood.Listening) stopListening()
+        if (mood is AgentMood.Listening) {
+            voice.stop()
+            mood = AgentMood.Idle
+            voiceLevel = 0f
+        }
         viewModelScope.launch {
+            val before = peekConversationId(getApplication()) ?: drafts.model.activeId
             graph.conversations.resume(id)
+            val after = peekConversationId(getApplication()) ?: before
+            val event = if (after == before) ContinuityEvent.Reopen else ContinuityEvent.Resume(after)
+            applyContinuity(drafts.dispatch(event))
             goHome()
         }
     }
+
+    /** Puts the parked conversation back on screen with its exact unsent draft. Does not send it. */
+    fun reopenParkedThread() = applyContinuity(drafts.dispatch(ContinuityEvent.Reopen))
 
     /** Ask the pager to show home (Home button, back from another page, after resuming). */
     private val _homeRequests = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1)
@@ -406,10 +452,19 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onHome() {
+        // Drop dictation without delivering a final result, so Home cannot send the partial.
+        if (mood is AgentMood.Listening) {
+            voice.stop()
+            mood = AgentMood.Idle
+            voiceLevel = 0f
+        }
+        applyContinuity(drafts.dispatch(ContinuityEvent.Home))
         goHome()
-        input = ""
-        if (mood is AgentMood.Listening) stopListening()
     }
+
+    fun dismissKeyboard() { keyboardDismissals++ }
+
+    fun noteAccessMayHaveChanged() { accessEpoch++ }
 
     // ---- Voice ---------------------------------------------------------------------------------------
 
@@ -499,6 +554,24 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun send(e: UiEvent) { viewModelScope.launch { _events.send(e) } }
+
+    private fun applyContinuity(effect: ContinuityEffect) {
+        if (effect.hideKeyboard) dismissKeyboard()
+    }
+
+    private fun syncConversation() {
+        val id = peekConversationId(getApplication()) ?: return
+        if (id != drafts.model.activeId) drafts.dispatch(ContinuityEvent.Adopt(id))
+    }
+
+    private fun parkedTitle(): String {
+        val echo = (if (Demo.active) Demo.canvas else graph.canvas.items)
+            .firstOrNull { it is CanvasItem.UserEcho } as? CanvasItem.UserEcho
+        return echo?.text?.lineSequence()?.firstOrNull()?.trim()?.take(48)?.takeIf { it.isNotEmpty() } ?: "Conversation"
+    }
+
+    private fun parkedThreadHasContent(): Boolean =
+        (if (Demo.active) Demo.canvas else graph.canvas.items).isNotEmpty()
 
     override fun onCleared() { voice.stop() }
 }
