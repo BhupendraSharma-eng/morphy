@@ -19,7 +19,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import bhupendra.morphy.core.intents.DirectBlockReason
 import bhupendra.morphy.core.intents.DirectMessageResult
+import bhupendra.morphy.core.intents.DirectReplyResolution
 import bhupendra.morphy.core.intents.DirectSendDispatch
 import bhupendra.morphy.core.intents.MessageStatuses
 import bhupendra.morphy.core.llm.jsonObjectIn
@@ -53,10 +55,13 @@ data class ForYouItem(
 
 /** Sends text through a notification's inline-reply action (WhatsApp, Telegram, SMS…). */
 object RemoteReply {
+    fun isActionReady(action: Notification.Action): Boolean =
+        action.remoteInputs?.any { it.allowFreeFormInput } == true
+
     fun dispatch(context: Context, action: Notification.Action, text: String): DirectSendDispatch {
         if (text.isBlank()) return DirectSendDispatch.Blocked("message text is required")
         val inputs = action.remoteInputs
-        if (inputs.isNullOrEmpty() || inputs.none { it.allowFreeFormInput }) {
+        if (!isActionReady(action) || inputs == null) {
             return DirectSendDispatch.Blocked("that chat notification has no text reply input")
         }
         val intent = Intent()
@@ -106,10 +111,18 @@ class ForYou(
             noteMorphySent(target.threadKey, body)
             remove(target.threadKey) // you answered: nothing left "for you" there
         },
+        isActionReady = RemoteReply::isActionReady,
     )
 
-    fun remember(threadKey: String, conversation: String, app: String, reply: Notification.Action?, open: PendingIntent?) {
-        directRouter.remember(threadKey, conversation, app, reply)
+    fun remember(
+        threadKey: String,
+        conversation: String,
+        app: String,
+        reply: Notification.Action?,
+        open: PendingIntent?,
+        profile: String? = null,
+    ) {
+        directRouter.remember(threadKey, conversation, app, reply, profile)
         open?.let { openIntents[threadKey] = it }
     }
 
@@ -124,7 +137,9 @@ class ForYou(
         text: String?,
         channel: String? = null,
         threadKey: String? = null,
-    ): DirectMessageResult = directRouter.replyTo(to, text, channel, threadKey)
+        account: String? = null,
+        profile: String? = null,
+    ): DirectMessageResult = directRouter.replyTo(to, text, channel, threadKey, account, profile)
 
     /**
      * Reply instantly through the conversation's notification — no app opened. [to] is matched strictly against chat names.
@@ -190,8 +205,8 @@ class ForYou(
     /** Receives each chat's urgency (0..1) from the For You decision; wired to the notification ranker. */
     var onUrgency: ((thread: String, fraction: Double) -> Unit)? = null
 
-    fun onMessage(msg: IncomingMessage, reply: Notification.Action?, open: PendingIntent?) {
-        remember(msg.threadKey, msg.conversation, msg.appLabel, reply, open)
+    fun onMessage(msg: IncomingMessage, reply: Notification.Action?, open: PendingIntent?, profile: String? = null) {
+        remember(msg.threadKey, msg.conversation, msg.appLabel, reply, open, profile)
         val stamp = System.currentTimeMillis()
         pending[msg.threadKey] = stamp
         scope.launch(Dispatchers.IO) {
@@ -326,7 +341,7 @@ class ReplyInChatTool internal constructor(
     private val routerRef: () -> DirectReplyRouter<*>,
     private val dispatcher: CoroutineDispatcher,
     @Suppress("UNUSED_PARAMETER") marker: Unit,
-) : bhupendra.morphy.core.agent.Tool {
+) : bhupendra.morphy.core.agent.PreflightableTool {
     constructor(forYouRef: () -> ForYou) : this(
         routerRef = { forYouRef().directRouter },
         dispatcher = Dispatchers.Main,
@@ -346,9 +361,47 @@ class ReplyInChatTool internal constructor(
             string("text", "Complete message to send, preserving every requested point")
             string("channel", "Optional app/channel name or package (e.g. 'WhatsApp', 'Telegram', 'SMS')")
             string("app", "Optional alias for channel")
+            string("account", "Optional account or profile (e.g. 'work', 'personal')")
             string("thread_key", "Optional exact thread key when disambiguating multiple accounts/chats")
         },
     )
+
+    override suspend fun preflight(args: JsonObject): bhupendra.morphy.core.agent.RoutePreflightResult {
+        val to = (args["to"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val text = (args["text"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val channel = ((args["channel"] as? JsonPrimitive)?.contentOrNull
+            ?: (args["app"] as? JsonPrimitive)?.contentOrNull)?.takeIf { it.isNotBlank() }
+        val threadKey = (args["thread_key"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val account = (args["account"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val profile = (args["profile"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val res = kotlinx.coroutines.withContext(dispatcher) {
+            routerRef().preflight(to = to, text = text, channel = channel, threadKey = threadKey, account = account, profile = profile)
+        }
+        return when (res) {
+            is DirectReplyResolution.Resolved -> bhupendra.morphy.core.agent.RoutePreflightResult(
+                available = true,
+                resolvedRecipient = res.target.conversation,
+                resolvedChannel = res.target.app,
+                resolvedAccount = account,
+                resolvedProfile = res.target.profile,
+                resolvedThreadKey = res.target.threadKey,
+            )
+            is DirectReplyResolution.Blocked -> {
+                val ambiguous = res.code in setOf(
+                    DirectBlockReason.AmbiguousRecipient,
+                    DirectBlockReason.AmbiguousChannel,
+                    DirectBlockReason.AmbiguousThread,
+                )
+                val missingInput = res.code == DirectBlockReason.MissingInput
+                bhupendra.morphy.core.agent.RoutePreflightResult(
+                    available = false,
+                    reason = res.reason,
+                    clarificationNeeded = ambiguous,
+                    unavailableForTurn = !ambiguous && !missingInput,
+                )
+            }
+        }
+    }
 
     override suspend fun run(args: JsonObject): bhupendra.morphy.core.agent.ToolOutcome {
         val to = (args["to"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -356,6 +409,8 @@ class ReplyInChatTool internal constructor(
         val channel = ((args["channel"] as? JsonPrimitive)?.contentOrNull
             ?: (args["app"] as? JsonPrimitive)?.contentOrNull)?.takeIf { it.isNotBlank() }
         val threadKey = (args["thread_key"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val account = (args["account"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val profile = (args["profile"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
         if (to == null && threadKey == null) {
             return bhupendra.morphy.core.agent.ToolOutcome("Error: to required", messageStatus = MessageStatuses.BLOCKED)
         }
@@ -363,7 +418,7 @@ class ReplyInChatTool internal constructor(
             return bhupendra.morphy.core.agent.ToolOutcome("Error: text required", messageStatus = MessageStatuses.BLOCKED)
         }
         val outcome = kotlinx.coroutines.withContext(dispatcher) {
-            routerRef().replyTo(to = to, text = text, channel = channel, threadKey = threadKey)
+            routerRef().replyTo(to = to, text = text, channel = channel, threadKey = threadKey, account = account, profile = profile)
         }
         return bhupendra.morphy.core.agent.ToolOutcome(outcome.text, messageStatus = outcome.messageStatus)
     }

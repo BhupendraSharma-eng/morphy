@@ -1,5 +1,8 @@
 package bhupendra.morphy.core.operator
 
+import bhupendra.morphy.core.agent.ApprovedSendContext
+import bhupendra.morphy.core.agent.ApprovedSendIntent
+import bhupendra.morphy.core.agent.Autonomy
 import bhupendra.morphy.core.agent.ToolSpec
 import bhupendra.morphy.core.agent.schema
 import bhupendra.morphy.core.llm.LlmEvent
@@ -111,6 +114,7 @@ class OperatorLoop(
         var approvedSend: ApprovedSend? = null
         val goal = structuredGoal ?: MessagingGoal.parse(task)
         val messaging = goal != null || bhupendra.morphy.core.agent.MessageGoal.requested(task)
+        val preApproved = if (messaging) kotlin.coroutines.coroutineContext[ApprovedSendContext]?.intent else null
         // How often each exact screen has been seen: revisiting the same screen again and again = going in circles.
         val visits = HashMap<Int, Int>().apply { put(last.tree.hashCode(), 1) }
         var confirmedFinal = false
@@ -137,7 +141,7 @@ class OperatorLoop(
             thinkHard = false
             val t0 = System.currentTimeMillis()
             // Notes ride along in the system prompt, so facts survive even though old screens are dropped.
-            val sys = system(messaging) + if (notes.isEmpty()) "" else "\n\nYour notes so far:\n" + notes.joinToString("\n") { "- $it" }
+            val sys = system(messaging, preApproved) + if (notes.isEmpty()) "" else "\n\nYour notes so far:\n" + notes.joinToString("\n") { "- $it" }
             // Reasoning models think before acting; a long screen needs room or the action gets cut off.
             var done = provider.stream(LlmRequest(sys, history.toList(), TOOLS, maxTokens = 4096, reasoningEffort = effort, kind = UsageKind.Operator))
                 .filterIsInstance<LlmEvent.Completed>().first()
@@ -224,27 +228,44 @@ class OperatorLoop(
                 ).also { trace("give_up (end_on=${s("end_on")}): ${it.summary}") }
                 "confirm_with_user" -> {
                     val question = s("question") ?: "Continue?"
-                    val ok = ui.confirm(question)
-                    confirmedFinal = ok
-                    if (messaging) {
-                        if (!ok) {
-                            return OperatorResult(
-                                false,
-                                "Not sent: you declined.",
-                                step,
-                                returnHome = false,
-                                sentSomething = sent,
-                                messageStatus = if (sendAttempted) (postSendEvidence?.status ?: MessageStatus.Unknown) else MessageStatus.Blocked,
-                            )
+                    val nonSendRisk = Regex(
+                        """\b(delete|remove|book|subscribe|unsubscribe|sign out|log ?out|${Autonomy.MONEY})\b""",
+                        RegexOption.IGNORE_CASE,
+                    )
+                    val preValid = if (messaging && preApproved != null && !nonSendRisk.containsMatchIn(question) &&
+                        questionContainsApprovalContext(question, goal, preApproved.draft)
+                    ) {
+                        val v = validateBeforeSend(last, goal, trackedDraft)
+                        if (v is PreSendValidation.Valid && preApprovedMatchesDraftAndIdentity(preApproved, last, goal, v.draft) == null) v else null
+                    } else null
+
+                    if (preValid != null) {
+                        confirmedFinal = true
+                        approvedSend = ApprovedSend(goal?.channel, goal?.recipient, preValid.draft)
+                        "User already approved sending this exact message. Proceed with tapping Send."
+                    } else {
+                        val ok = ui.confirm(question)
+                        confirmedFinal = ok
+                        if (messaging) {
+                            if (!ok) {
+                                return OperatorResult(
+                                    false,
+                                    "Not sent: you declined.",
+                                    step,
+                                    returnHome = false,
+                                    sentSomething = sent,
+                                    messageStatus = if (sendAttempted) (postSendEvidence?.status ?: MessageStatus.Unknown) else MessageStatus.Blocked,
+                                )
+                            }
+                            val valid = validateBeforeSend(last, goal, trackedDraft)
+                            approvedSend = if (valid is PreSendValidation.Valid &&
+                                questionContainsApprovalContext(question, goal, valid.draft)
+                            ) {
+                                ApprovedSend(goal?.channel, goal?.recipient, valid.draft)
+                            } else null
                         }
-                        val valid = validateBeforeSend(last, goal, trackedDraft)
-                        approvedSend = if (valid is PreSendValidation.Valid &&
-                            questionContainsApprovalContext(question, goal, valid.draft)
-                        ) {
-                            ApprovedSend(goal?.channel, goal?.recipient, valid.draft)
-                        } else null
+                        if (ok) "User ALLOWED. Proceed with exactly that action next." else "User DENIED. Do not do it; finish or try something else."
                     }
-                    if (ok) "User ALLOWED. Proceed with exactly that action next." else "User DENIED. Do not do it; finish or try something else."
                 }
                 "note" -> { s("text")?.let { notes += it.take(300) }; "Noted." }
                 "wait" -> {
@@ -293,8 +314,15 @@ class OperatorLoop(
                             sendTap -> when (val v = validateBeforeSend(preActionScreen, goal, trackedDraft)) {
                                 is PreSendValidation.Invalid -> v.reason
                                 is PreSendValidation.Valid -> {
-                                    pendingValidDraft = v.draft
-                                    null
+                                    val preApprovedErr = preApproved?.let {
+                                        preApprovedMatchesDraftAndIdentity(it, preActionScreen, goal, v.draft)
+                                    }
+                                    if (preApprovedErr != null) {
+                                        preApprovedErr
+                                    } else {
+                                        pendingValidDraft = v.draft
+                                        null
+                                    }
                                 }
                             }
                             else -> null
@@ -306,8 +334,10 @@ class OperatorLoop(
                         } else {
                             val gate = if (messaging && sendTap) {
                                 val draftToSend = pendingValidDraft.orEmpty()
-                                val alreadyApproved = confirmedFinal &&
-                                    approvedSend?.matches(goal?.channel, goal?.recipient, draftToSend) == true
+                                val matchesTurnApproval = preApproved != null &&
+                                    preApprovedMatchesDraftAndIdentity(preApproved, preActionScreen, goal, draftToSend) == null
+                                val alreadyApproved = matchesTurnApproval || (confirmedFinal &&
+                                    approvedSend?.matches(goal?.channel, goal?.recipient, draftToSend) == true)
                                 confirmedFinal = false
                                 approvedSend = null
                                 if (!alreadyApproved && autonomy.operatorConfirm.containsMatchIn(targetObj!!.label)) {
@@ -422,6 +452,30 @@ class OperatorLoop(
         )
     }
 
+    private fun preApprovedMatchesDraftAndIdentity(
+        preApproved: ApprovedSendIntent,
+        screen: ScreenSnapshot,
+        goal: MessagingGoal?,
+        draft: String,
+    ): String? {
+        if (MessagingGoal.normalizeText(draft) != MessagingGoal.normalizeText(preApproved.draft)) {
+            return "Refused before Send: draft \"${draft.take(80)}\" does not match the user-approved message \"${preApproved.draft.take(80)}\". Update the draft first."
+        }
+        if (!preApproved.channel.isNullOrBlank() && !channelMatchesApp(preApproved.channel, screen.app)) {
+            return "Refused before Send: current app '${screen.app}' does not match user-approved channel '${preApproved.channel}'."
+        }
+        if (!preApproved.recipient.isNullOrBlank() && !recipientMatchesOnScreen(preApproved.recipient, screen)) {
+            return "Refused before Send: user-approved recipient '${preApproved.recipient}' is not confirmed on screen."
+        }
+        if (!preApproved.account.isNullOrBlank() && goal?.account != null && !preApproved.account.equals(goal.account, ignoreCase = true)) {
+            return "Refused before Send: account '${goal.account}' does not match user-approved account '${preApproved.account}'."
+        }
+        if (!preApproved.profile.isNullOrBlank() && goal?.profile != null && !preApproved.profile.equals(goal.profile, ignoreCase = true)) {
+            return "Refused before Send: profile '${goal.profile}' does not match user-approved profile '${preApproved.profile}'."
+        }
+        return null
+    }
+
     private fun questionContainsApprovalContext(question: String, goal: MessagingGoal?, draft: String): Boolean {
         val normQ = MessagingGoal.normalizeText(question).lowercase()
         val recipientOk = goal?.recipient.isNullOrBlank() || normQ.contains(MessagingGoal.normalizeText(goal!!.recipient!!).lowercase())
@@ -467,15 +521,21 @@ class OperatorLoop(
         }
     }
 
-    private fun system(messaging: Boolean): String {
-        val confirmRule = when (autonomy) {
-            bhupendra.morphy.core.agent.Autonomy.Autonomous ->
+    private fun system(messaging: Boolean, preApproved: ApprovedSendIntent? = null): String {
+        val confirmRule = when {
+            messaging && preApproved != null ->
+                "- The user already approved sending the exact message \"${preApproved.draft}\" to " +
+                    "${preApproved.recipient ?: "the recipient"}${preApproved.channel?.let { " on $it" } ?: ""}. " +
+                    "Do NOT call confirm_with_user again for sending this exact message; type the exact approved message with enter=false, " +
+                    "verify the recipient and draft on screen, and tap Send once. You MUST still call confirm_with_user before any other " +
+                    "irreversible action (payments, purchases, deletions, or a different recipient/message/app)."
+            autonomy == bhupendra.morphy.core.agent.Autonomy.Autonomous ->
                 "- You have full autonomy: carry the task through to the end, including sending, posting, deleting and booking.\n" +
                     "  Make reasonable assumptions instead of asking. The ONLY exception: before spending money (pay, buy,\n" +
                     "  order, transfer, subscribe) call confirm_with_user."
-            bhupendra.morphy.core.agent.Autonomy.Balanced ->
+            autonomy == bhupendra.morphy.core.agent.Autonomy.Balanced ->
                 "- Before sending, posting, deleting, or spending money, call confirm_with_user. Everything else: just do it."
-            bhupendra.morphy.core.agent.Autonomy.Careful ->
+            else ->
                 "- Before any irreversible step — send, post, pay, buy, order, book, delete, subscribe/unsubscribe, transfer —\n" +
                     "  call confirm_with_user with a precise one-line question first."
         }

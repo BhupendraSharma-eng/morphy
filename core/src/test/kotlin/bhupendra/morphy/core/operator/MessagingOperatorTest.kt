@@ -1,5 +1,7 @@
 package bhupendra.morphy.core.operator
 
+import bhupendra.morphy.core.agent.ApprovedSendContext
+import bhupendra.morphy.core.agent.ApprovedSendIntent
 import bhupendra.morphy.core.agent.Autonomy
 import bhupendra.morphy.core.llm.LlmEvent
 import bhupendra.morphy.core.llm.LlmProvider
@@ -319,5 +321,48 @@ class MessagingOperatorTest {
         val after = before.copy(tree = before.tree.replace("EditText \"Hello\"", "EditText \"Message\""))
         assertEquals(MessageStatus.Submitted, evaluatePostSend(before, after, goal, "Hello").status)
         assertEquals(MessageStatus.Unknown, evaluatePostSend(before, after.copy(app = "Launcher"), goal, "Hello").status)
+    }
+
+    @Test fun `pre-approved send intent skips duplicate confirm only when screen recipient, channel and draft match`() = runTest {
+        val approved = ApprovedSendIntent(
+            recipient = "Jalaj",
+            channel = "WhatsApp",
+            account = "personal",
+            draft = "Hey Jalaj, how are you doing?",
+        )
+
+        // 1. Exact match skips duplicate confirm_with_user and Send tap prompt
+        val screenMatch = ChatScreen(app = "WhatsApp", activeContact = "Jalaj")
+        val uiMatch = RecordingUi(allowConfirm = true)
+        val pMatch = ScriptProvider(
+            "type" to """{"id":3,"text":"Hey Jalaj, how are you doing?","enter":false}""",
+            "confirm_with_user" to """{"question":"Send in WhatsApp to Jalaj: Hey Jalaj, how are you doing?"}""",
+            "tap" to """{"id":4}""",
+            "done" to """{"summary":"Sent","end_on":"home"}""",
+        )
+        val rMatch = kotlinx.coroutines.withContext(ApprovedSendContext(approved)) {
+            OperatorLoop(pMatch, screenMatch, uiMatch, autonomy = Autonomy.Careful)
+                .run("In WhatsApp, send Jalaj: Hey Jalaj, how are you doing?")
+        }
+        assertTrue(rMatch.success)
+        assertTrue(uiMatch.confirms.isEmpty())
+        assertEquals(listOf("Hey Jalaj, how are you doing?"), screenMatch.sentMessages)
+
+        // 2. Different draft on screen is refused before Send even with ApprovedSendContext
+        val screenMismatch = ChatScreen(app = "WhatsApp", activeContact = "Jalaj")
+        val uiMismatch = RecordingUi(allowConfirm = true)
+        val pMismatch = ScriptProvider(
+            "type" to """{"id":3,"text":"Hi Jalaj, how are you doing?","enter":false}""",
+            "tap" to """{"id":4}""",
+            "give_up" to """{"reason":"refused"}""",
+        )
+        val rMismatch = kotlinx.coroutines.withContext(ApprovedSendContext(approved)) {
+            OperatorLoop(pMismatch, screenMismatch, uiMismatch, autonomy = Autonomy.Careful)
+                .run("In WhatsApp, send Jalaj: Hey Jalaj, how are you doing?")
+        }
+        assertFalse(rMismatch.success)
+        assertTrue(screenMismatch.sentMessages.isEmpty())
+        val refusalMsg = pMismatch.requests.last().messages.filterIsInstance<Msg.ToolResult>().last().content
+        assertTrue(refusalMsg.contains("does not match the user-approved message"))
     }
 }

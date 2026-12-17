@@ -1,5 +1,6 @@
 package bhupendra.morphy.core.agent
 
+import bhupendra.morphy.core.operator.MessagingGoal
 import bhupendra.morphy.core.surface.Block
 import bhupendra.morphy.core.surface.Surface
 import bhupendra.morphy.core.text.NameMatch
@@ -26,6 +27,112 @@ enum class MessageDeliveryStatus {
 
     val isAttempted: Boolean
         get() = this == Submitted || this == Sent || this == Delivered || this == Unknown
+
+    val isVerifiedSend: Boolean
+        get() = this == Sent || this == Delivered || this == Submitted
+}
+
+data class VerifiedConversationIdentity(
+    val recipientKey: String,
+    val resolvedRecipient: String,
+    val channel: String,
+    val account: String? = null,
+    val profile: String? = null,
+    val resolvedNumber: String? = null,
+    val threadKey: String? = null,
+    val backend: String? = null,
+    val status: MessageDeliveryStatus,
+    val turnIndex: Int,
+    val recordedAtMs: Long,
+) {
+    fun isReliableRecent(
+        currentTurnIndex: Int,
+        nowMs: Long,
+        maxAgeMs: Long = 15 * 60_000L,
+        maxTurnGap: Int = 5,
+    ): Boolean = status.isVerifiedSend &&
+        resolvedRecipient.isNotBlank() &&
+        channel.isNotBlank() &&
+        (nowMs - recordedAtMs) in 0..maxAgeMs &&
+        (currentTurnIndex - turnIndex) in 0..maxTurnGap
+}
+
+data class ApprovedSendIntent(
+    val recipient: String?,
+    val resolvedNumber: String? = null,
+    val channel: String?,
+    val account: String? = null,
+    val profile: String? = null,
+    val draft: String,
+) {
+    fun matches(candidate: ApprovedSendIntent): Boolean = matches(
+        recipient = candidate.recipient,
+        resolvedNumber = candidate.resolvedNumber,
+        channel = candidate.channel,
+        account = candidate.account,
+        profile = candidate.profile,
+        draft = candidate.draft,
+    )
+
+    fun matches(
+        recipient: String?,
+        resolvedNumber: String?,
+        channel: String?,
+        account: String?,
+        profile: String?,
+        draft: String?,
+    ): Boolean {
+        val cleanDraft = draft?.let(::normalizeDraft).orEmpty()
+        if (cleanDraft.isBlank() || cleanDraft != normalizeDraft(this.draft)) return false
+
+        val expectedChannel = this.channel?.let(::canonicalChannel)
+        val actualChannel = channel?.let(::canonicalChannel)
+        if (expectedChannel != null) {
+            if (actualChannel == null || expectedChannel != actualChannel) return false
+        } else if (actualChannel != null) {
+            return false
+        }
+
+        val expectedRecipient = this.recipient?.let(::normalizeTextToken)
+        val actualRecipient = recipient?.let(::normalizeTextToken)
+        if (expectedRecipient != null) {
+            val nameOk = actualRecipient != null && actualRecipient == expectedRecipient
+            val expectedDigits = this.resolvedNumber?.filter(Char::isDigit).orEmpty()
+            val actualDigits = (resolvedNumber ?: recipient)?.filter(Char::isDigit).orEmpty()
+            val numberOk = expectedDigits.length >= 3 && actualDigits == expectedDigits
+            if (!nameOk && !numberOk) return false
+        }
+
+        if (normalizeOptional(this.account) != normalizeOptional(account)) return false
+        if (normalizeOptional(this.profile) != normalizeOptional(profile)) return false
+        return true
+    }
+
+    companion object {
+        private fun normalizeTextToken(s: String): String =
+            MessagingGoal.normalizeText(s).replace(Regex("\\s+"), " ").lowercase()
+
+        private fun normalizeOptional(s: String?): String? =
+            s?.trim()?.replace(Regex("\\s+"), " ")?.lowercase()?.takeIf { it.isNotBlank() }
+
+        private fun normalizeDraft(s: String): String =
+            MessagingGoal.normalizeText(s)
+
+        private fun canonicalChannel(s: String): String {
+            val norm = normalizeTextToken(s)
+            return if (norm in setOf("sms", "messages", "google messages", "android messages", "text", "text message")) {
+                "sms"
+            } else {
+                norm
+            }
+        }
+    }
+}
+
+/** Set only by the agent after user approval of an exact send intent. */
+class ApprovedSendContext internal constructor(val intent: ApprovedSendIntent) :
+    kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<ApprovedSendContext>
 }
 
 data class MessageAttemptRecord(
@@ -174,9 +281,33 @@ internal class MessageGoalTracker(
     private val attemptStore: MessageAttemptStore,
     private val quiet: Boolean,
     private val reconcileAttempt: (suspend (MessageAttemptRecord) -> Boolean)?,
+    verifiedIdentities: List<VerifiedConversationIdentity> = emptyList(),
+    currentTurnIndex: Int = 0,
+    nowMs: Long = 0L,
 ) {
-    var goal: StructuredMessageGoal = resolveFromContext(initialGoal, turnContextText)
+    private val initialRecipient: String? = initialGoal.recipient
+    private var ambiguityNote: String? = null
+    private var resolvedNumber: String? = null
+    private var resolvedThreadKey: String? = null
+    private var contactAmbiguous: Boolean = false
+    private var contactLookupFailed: Boolean = false
+    private var contactLookupPerformed: Boolean = false
+    private var accountAmbiguous: Boolean = false
+
+    var goal: StructuredMessageGoal = resolveInitialGoal(
+        initialGoal,
+        turnContextText,
+        verifiedIdentities,
+        currentTurnIndex,
+        nowMs,
+    )
         private set
+
+    init {
+        if (!accountAmbiguous) {
+            accountAmbiguous = checkAccountAmbiguity(goal, turnContextText)
+        }
+    }
 
     var status: MessageDeliveryStatus = MessageDeliveryStatus.None
         private set
@@ -195,11 +326,14 @@ internal class MessageGoalTracker(
     var userExplicitlyChoseVisible: Boolean = false
         private set
 
-    private var resolvedNumber: String? = null
-    private var contactAmbiguous: Boolean = false
-    private var contactLookupFailed: Boolean = false
-    private var contactLookupPerformed: Boolean = false
-    private var accountAmbiguous: Boolean = checkAccountAmbiguity(goal, turnContextText)
+    var approvedIntent: ApprovedSendIntent? = null
+        private set
+    var approvedByUserEdit: Boolean = false
+        private set
+    private var zeroEffectAfterApproval: Boolean = false
+
+    private val unavailableRoutes = mutableSetOf<String>()
+    private val unavailableRouteReasons = mutableMapOf<String, String>()
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -223,17 +357,192 @@ internal class MessageGoalTracker(
         }
     }
 
-    private fun resolveFromContext(g: StructuredMessageGoal, ctx: String?): StructuredMessageGoal {
-        if (!g.isReply || g.channel != null || g.recipient == null) return g
-        val matches = parseReplyableChats(ctx).filter {
-            it.name.equals(g.recipient, ignoreCase = true) || NameMatch.score(g.recipient, it.name) >= 0.75
+    private fun resolveInitialGoal(
+        g: StructuredMessageGoal,
+        ctx: String?,
+        verifiedIdentities: List<VerifiedConversationIdentity>,
+        currentTurnIndex: Int,
+        nowMs: Long,
+    ): StructuredMessageGoal {
+        val recent = verifiedIdentities.filter { it.isReliableRecent(currentTurnIndex, nowMs) }
+        val replyables = parseReplyableChats(ctx)
+
+        if (g.recipient != null) {
+            val matchingIdentities = recent.filter { id -> identityMatchesRecipient(id, g.recipient) }
+            val matchingReplyables = replyables.filter {
+                it.name.equals(g.recipient, ignoreCase = true) || NameMatch.score(g.recipient, it.name) >= 0.75
+            }
+
+            if (g.channel != null && g.channelConfirmed) {
+                val sameChannel = matchingIdentities.filter { channelsEquivalent(it.channel, g.channel) }
+                val filtered = if (g.account != null) {
+                    sameChannel.filter { it.account == null || it.account.equals(g.account, ignoreCase = true) }
+                } else sameChannel
+                val distinct = filtered.distinctBy(::identityKey)
+                if (distinct.size > 1) {
+                    val distinctNames = distinct.map { it.resolvedRecipient.lowercase() }.distinct()
+                    if (distinctNames.size > 1) contactAmbiguous = true else accountAmbiguous = true
+                    ambiguityNote = "Multiple recent ${g.channel} identities match '${g.recipient}': " +
+                        distinct.joinToString { formatIdentityLabel(it) } + ". Ask which one to use."
+                    return g
+                }
+                if (distinct.size == 1) {
+                    val chosen = distinct.single()
+                    resolvedNumber = chosen.resolvedNumber
+                    resolvedThreadKey = chosen.threadKey
+                    return g.copy(
+                        recipient = chosen.resolvedRecipient,
+                        account = g.account ?: chosen.account,
+                        profile = g.profile ?: chosen.profile,
+                        resolvedFromConversation = true,
+                    )
+                }
+                return g
+            }
+
+            // Channel was not explicitly named by the user on this turn.
+            val replyableChannels = matchingReplyables.mapNotNull { it.channel }.distinctBy(::canonicalChannelKey)
+            val distinctIdentities = matchingIdentities.distinctBy(::identityKey)
+            val identityChannels = distinctIdentities.map { it.channel }.distinctBy(::canonicalChannelKey)
+
+            val conflictWithReplyable = distinctIdentities.isNotEmpty() && replyableChannels.any { rc ->
+                identityChannels.none { ic -> channelsEquivalent(ic, rc) }
+            }
+            if (conflictWithReplyable || identityChannels.size > 1 || replyableChannels.size > 1) {
+                val opts = (identityChannels + replyableChannels).distinctBy(::canonicalChannelKey)
+                ambiguityNote = "Multiple channels match '${g.recipient}' (${opts.joinToString(", ")}). Ask which channel to use."
+                return g
+            }
+
+            if (distinctIdentities.size > 1) {
+                val sharedChannel = identityChannels.singleOrNull()
+                val distinctNames = distinctIdentities.map { it.resolvedRecipient.lowercase() }.distinct()
+                if (distinctNames.size > 1) contactAmbiguous = true else accountAmbiguous = true
+                ambiguityNote = "Multiple recent verified identities match '${g.recipient}': " +
+                    distinctIdentities.joinToString { formatIdentityLabel(it) } + ". Ask which one to use."
+                return if (sharedChannel != null) g.copy(channel = sharedChannel, channelConfirmed = true) else g
+            }
+
+            if (distinctIdentities.size == 1) {
+                if (matchingReplyables.size > 1) {
+                    accountAmbiguous = true
+                    ambiguityNote = "Multiple active chats match '${g.recipient}' on ${distinctIdentities.single().channel}. Ask which one to use."
+                    return g.copy(channel = distinctIdentities.single().channel, channelConfirmed = true)
+                }
+                val chosen = distinctIdentities.single()
+                if (g.account != null && chosen.account != null && !g.account.equals(chosen.account, ignoreCase = true)) {
+                    return g.copy(channel = chosen.channel, channelConfirmed = true)
+                }
+                val resolvedGoal = g.copy(
+                    recipient = chosen.resolvedRecipient,
+                    channel = chosen.channel,
+                    channelConfirmed = true,
+                    account = g.account ?: chosen.account,
+                    profile = g.profile ?: chosen.profile,
+                    resolvedFromConversation = true,
+                )
+                if (chosen.account == null && chosen.profile == null && checkAccountAmbiguity(resolvedGoal, ctx)) {
+                    accountAmbiguous = true
+                    ambiguityNote = "Multiple accounts exist for ${chosen.channel}. Ask which account to use."
+                    return resolvedGoal.copy(resolvedFromConversation = false)
+                }
+                resolvedNumber = chosen.resolvedNumber
+                resolvedThreadKey = chosen.threadKey
+                return resolvedGoal
+            }
+
+            if (g.isReply && matchingReplyables.size == 1 && replyableChannels.size == 1) {
+                return g.copy(channel = replyableChannels.single(), channelConfirmed = true)
+            }
+            if (g.isReply && matchingReplyables.size > 1 && replyableChannels.size == 1) {
+                accountAmbiguous = true
+                ambiguityNote = "Multiple active chats match '${g.recipient}' on ${replyableChannels.single()}. Ask which chat to use."
+                return g.copy(channel = replyableChannels.single(), channelConfirmed = true)
+            }
+            return g
         }
-        val channels = matches.mapNotNull { it.channel }.distinctBy { it.lowercase() }
-        return if (matches.size == 1 && channels.size == 1) {
-            g.copy(channel = channels.single(), channelConfirmed = true)
-        } else {
-            g
+
+        // Recipient omitted (e.g. "reply to him and ask how he is doing")
+        if (g.isMessaging && (g.isReply || hasAnaphora(g.rawRequest))) {
+            val filtered = if (g.channel != null && g.channelConfirmed) {
+                recent.filter { channelsEquivalent(it.channel, g.channel) }
+            } else recent
+            val distinct = filtered.distinctBy(::identityKey)
+            if (distinct.size == 1 && replyables.size <= 1) {
+                val chosen = distinct.single()
+                val replyableConflicts = replyables.any {
+                    !identityMatchesRecipient(chosen, it.name) ||
+                        (it.channel != null && !channelsEquivalent(it.channel, chosen.channel))
+                }
+                if (!replyableConflicts) {
+                    resolvedNumber = chosen.resolvedNumber
+                    resolvedThreadKey = chosen.threadKey
+                    return g.copy(
+                        recipient = chosen.resolvedRecipient,
+                        channel = g.channel ?: chosen.channel,
+                        channelConfirmed = true,
+                        account = g.account ?: chosen.account,
+                        profile = g.profile ?: chosen.profile,
+                        resolvedFromConversation = true,
+                    )
+                }
+            }
+            if (distinct.size > 1) {
+                contactAmbiguous = true
+                ambiguityNote = "Multiple recent recipients in this conversation (${distinct.joinToString { formatIdentityLabel(it) }}). Ask who to reply to."
+            }
         }
+        return g
+    }
+
+    private fun identityMatchesRecipient(id: VerifiedConversationIdentity, target: String): Boolean {
+        val normTarget = target.trim().replace(Regex("\\s+"), " ").lowercase()
+        if (normTarget.isBlank()) return false
+        if (id.recipientKey.equals(normTarget, ignoreCase = true) ||
+            id.resolvedRecipient.equals(normTarget, ignoreCase = true) ||
+            NameMatch.score(target, id.resolvedRecipient) >= 0.75 ||
+            NameMatch.score(target, id.recipientKey) >= 0.75
+        ) return true
+        val digits = target.filter(Char::isDigit)
+        val idDigits = id.resolvedNumber?.filter(Char::isDigit).orEmpty()
+        return digits.length >= 3 && digits == idDigits
+    }
+
+    private fun identityKey(id: VerifiedConversationIdentity): String = listOf(
+        id.resolvedRecipient.trim().lowercase(),
+        canonicalChannelKey(id.channel),
+        id.account?.trim()?.lowercase().orEmpty(),
+        id.profile?.trim()?.lowercase().orEmpty(),
+    ).joinToString("|")
+
+    private fun formatIdentityLabel(id: VerifiedConversationIdentity): String = buildString {
+        append(id.resolvedRecipient)
+        append(" on ")
+        append(id.channel)
+        val qualifier = listOfNotNull(id.account, id.profile).distinct().joinToString("/")
+        if (qualifier.isNotBlank()) append(" ($qualifier)")
+    }
+
+    private fun canonicalChannelKey(ch: String): String {
+        val norm = ch.trim().lowercase()
+        return if (norm in setOf("sms", "messages", "google messages", "android messages", "text", "text message")) "sms" else norm
+    }
+
+    private fun channelsEquivalent(a: String, b: String): Boolean =
+        canonicalChannelKey(a) == canonicalChannelKey(b)
+
+    private fun hasAnaphora(text: String): Boolean =
+        Regex("""\b(?:him|her|them)\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+
+    fun contextNote(): String? = when {
+        ambiguityNote != null -> "Ambiguity detected: $ambiguityNote"
+        goal.resolvedFromConversation && goal.recipient != null && goal.channel != null -> buildString {
+            append("Verified same-conversation identity for this follow-up: recipient=${goal.recipient}, channel=${goal.channel}")
+            goal.account?.let { append(", account=$it") }
+            goal.profile?.let { append(", profile=$it") }
+            append(". Do not re-ask channel or contact unless the user asks to change it.")
+        }
+        else -> null
     }
 
     private fun checkAccountAmbiguity(g: StructuredMessageGoal, ctx: String?): Boolean {
@@ -242,6 +551,149 @@ internal class MessageGoalTracker(
             it.contains("accounts", ignoreCase = true) && it.contains(g.channel, ignoreCase = true)
         } ?: return false
         return line.contains(',') || line.contains(';') || line.contains(" and ", ignoreCase = true)
+    }
+
+    fun applyPreflightResolution(preflight: RoutePreflightResult) {
+        var next = goal
+        if (!preflight.resolvedRecipient.isNullOrBlank()) {
+            next = next.copy(recipient = preflight.resolvedRecipient)
+        }
+        if (!preflight.resolvedChannel.isNullOrBlank()) {
+            next = next.copy(channel = preflight.resolvedChannel, channelConfirmed = true)
+        }
+        if (!preflight.resolvedAccount.isNullOrBlank()) {
+            next = next.copy(account = preflight.resolvedAccount)
+            accountAmbiguous = false
+        }
+        if (!preflight.resolvedProfile.isNullOrBlank()) {
+            next = next.copy(profile = preflight.resolvedProfile)
+        }
+        if (!preflight.resolvedNumber.isNullOrBlank()) {
+            resolvedNumber = preflight.resolvedNumber
+        }
+        if (!preflight.resolvedThreadKey.isNullOrBlank()) {
+            resolvedThreadKey = preflight.resolvedThreadKey
+        }
+        goal = next
+    }
+
+    fun onPreflightBlocked(toolName: String, args: JsonObject, preflight: RoutePreflightResult) {
+        if (preflight.clarificationNeeded) {
+            val reason = preflight.reason.orEmpty()
+            when {
+                reason.contains("account", ignoreCase = true) || reason.contains("profile", ignoreCase = true) ->
+                    accountAmbiguous = true
+                reason.contains("recipient", ignoreCase = true) || reason.contains("contact", ignoreCase = true) ->
+                    contactAmbiguous = true
+            }
+        }
+        if (preflight.unavailableForTurn) {
+            markRouteUnavailable(toolName, args, preflight.routeKey, preflight.reason)
+        }
+    }
+
+    private fun routeSignature(toolName: String, args: JsonObject): String {
+        val channel = canonicalChannelKey(args.str("channel") ?: args.str("app") ?: goal.channel.orEmpty())
+        val recipient = (args.str("to") ?: args.str("recipient") ?: goal.recipient.orEmpty())
+            .trim().replace(Regex("\\s+"), " ").lowercase()
+        val account = (args.str("account") ?: goal.account.orEmpty()).trim().lowercase()
+        val profile = (args.str("profile") ?: goal.profile.orEmpty()).trim().lowercase()
+        val attention = if (toolName == "operate_phone") (args.str("attention")?.trim()?.lowercase() ?: "auto") else ""
+        return listOf(toolName, attention, channel, recipient, account, profile).joinToString("|")
+    }
+
+    fun markRouteUnavailable(toolName: String, args: JsonObject, customKey: String? = null, reason: String? = null) {
+        val sig = routeSignature(toolName, args)
+        unavailableRoutes += sig
+        if (!reason.isNullOrBlank()) unavailableRouteReasons[sig] = reason
+        if (!customKey.isNullOrBlank()) {
+            unavailableRoutes += customKey
+            if (!reason.isNullOrBlank()) unavailableRouteReasons[customKey] = reason
+        }
+        if (toolName == "operate_phone" && args.str("attention").equals("quiet", ignoreCase = true)) {
+            val autoSig = routeSignature(toolName, JsonObject(args - "attention"))
+            unavailableRoutes += autoSig
+            if (!reason.isNullOrBlank()) unavailableRouteReasons[autoSig] = reason
+        }
+    }
+
+    fun isRouteUnavailable(toolName: String, args: JsonObject): String? {
+        if (!isSendAction(toolName) && toolName != "compose_message") return null
+        val sig = routeSignature(toolName, args)
+        if (sig in unavailableRoutes) {
+            return unavailableRouteReasons[sig]?.let {
+                "Route $toolName is already unavailable in this turn ($it). Do not retry this route; use an available route or report honestly."
+            } ?: "Route $toolName is unavailable in this turn. Do not retry it."
+        }
+        return null
+    }
+
+    fun extractSendCandidate(toolName: String, args: JsonObject): ApprovedSendIntent {
+        val parsedOp = if (toolName == "operate_phone") {
+            MessagingGoal.parse(
+                task = args.str("task").orEmpty(),
+                channelArg = args.str("channel"),
+                recipientArg = args.str("recipient"),
+                draftArg = args.str("message"),
+                accountArg = args.str("account"),
+            )
+        } else null
+
+        val recipient = args.str("to") ?: args.str("recipient") ?: parsedOp?.recipient ?: goal.recipient
+        val channel = args.str("channel") ?: args.str("app") ?: parsedOp?.channel ?: goal.channel
+        val account = args.str("account") ?: parsedOp?.account ?: goal.account
+        val profile = args.str("profile") ?: parsedOp?.profile ?: goal.profile
+        val draft = when (toolName) {
+            "operate_phone" -> args.str("message")
+                ?: args.str("text")
+                ?: parsedOp?.explicitDraft
+                ?: args.str("task").orEmpty()
+            else -> args.str("text") ?: args.str("body") ?: args.str("message") ?: args.str("reply").orEmpty()
+        }
+        return ApprovedSendIntent(
+            recipient = recipient,
+            resolvedNumber = resolvedNumber,
+            channel = channel,
+            account = account,
+            profile = profile,
+            draft = draft.trim(),
+        )
+    }
+
+    fun canReuseApproval(candidate: ApprovedSendIntent): Boolean {
+        val existing = approvedIntent ?: return false
+        if (status.isAttempted || denied) return false
+        if (!zeroEffectAfterApproval) return false
+        return existing.matches(candidate)
+    }
+
+    fun recordApproval(intent: ApprovedSendIntent, edited: Boolean) {
+        approvedIntent = intent
+        if (edited) approvedByUserEdit = true
+        zeroEffectAfterApproval = false
+    }
+
+    fun onBeforeDispatch() {
+        zeroEffectAfterApproval = false
+    }
+
+    fun verifiedIdentity(turnIndex: Int, nowMs: Long): VerifiedConversationIdentity? {
+        if (!status.isVerifiedSend) return null
+        val rec = goal.recipient?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val ch = goal.channel?.trim()?.takeIf { it.isNotBlank() && goal.channelConfirmed } ?: return null
+        return VerifiedConversationIdentity(
+            recipientKey = (initialRecipient ?: rec).trim().lowercase(),
+            resolvedRecipient = rec,
+            channel = ch,
+            account = goal.account,
+            profile = goal.profile,
+            resolvedNumber = resolvedNumber,
+            threadKey = resolvedThreadKey,
+            backend = attemptedBackend,
+            status = status,
+            turnIndex = turnIndex,
+            recordedAtMs = nowMs,
+        )
     }
 
     fun isSendAction(toolName: String): Boolean = when (toolName) {
@@ -265,6 +717,10 @@ internal class MessageGoalTracker(
         if (pendingApproval && MessageGoal.isMessagingTool(toolName)) {
             return "Waiting for user approval before sending. Do not execute or retry until approved."
         }
+        if (isSendAction(toolName) && status.isAttempted) {
+            return "No new send attempted. A submission attempt was already recorded (${status.name.lowercase()} via ${attemptedBackend ?: toolName}). Reconcile the conversation before retrying."
+        }
+        isRouteUnavailable(toolName, args)?.let { return it }
         if (MessageGoal.navigationOnly(toolName)) {
             return when {
                 goal.requiresSend || goal.requiresDraft -> MessageGoal.REDIRECT
@@ -278,13 +734,21 @@ internal class MessageGoalTracker(
             }
         }
 
-        return when (toolName) {
+        val err = when (toolName) {
             "compose_message" -> validateComposeMessage(args)
             "send_sms" -> validateSendSms(args)
             "reply_in_chat" -> validateReplyInChat(args)
             "operate_phone" -> validateOperatePhone(args)
             else -> null
         }
+        if (err != null) return err
+        if (approvedByUserEdit && approvedIntent != null && isSendAction(toolName)) {
+            val candidate = extractSendCandidate(toolName, args)
+            if (MessagingGoal.normalizeText(candidate.draft) != MessagingGoal.normalizeText(approvedIntent!!.draft)) {
+                return "Draft must match the user-approved edited message: \"${approvedIntent!!.draft}\"."
+            }
+        }
+        return null
     }
 
     private fun validateComposeMessage(args: JsonObject): String? {
@@ -334,9 +798,11 @@ internal class MessageGoalTracker(
         if (recipientNeedsLookup && to.none { it.isDigit() }) {
             return "Resolve '${goal.recipient}' to an exact phone number before calling send_sms."
         }
+        val acct = MessageGoal.validateAccount(goal, args.str("account"), args.str("profile"))
+        if (acct is ValidationResult.Invalid) return acct.reason
         val rec = MessageGoal.validateRecipient(goal, to, resolvedNumber)
         if (rec is ValidationResult.Invalid) return rec.reason
-        val draft = MessageGoal.validateDraft(goal, args.str("text"))
+        val draft = validateEffectiveDraft(args.str("text"))
         return (draft as? ValidationResult.Invalid)?.reason
     }
 
@@ -350,6 +816,8 @@ internal class MessageGoalTracker(
         val requestedChannel = args.str("channel") ?: args.str("app")
         val channelCheck = MessageGoal.validateChannel(goal, requestedChannel)
         if (channelCheck is ValidationResult.Invalid) return channelCheck.reason
+        val acct = MessageGoal.validateAccount(goal, args.str("account"), args.str("profile"))
+        if (acct is ValidationResult.Invalid) return acct.reason
         val to = args.str("to")
         val replyables = parseReplyableChats(turnContextText)
         if (replyables.isNotEmpty() && !to.isNullOrBlank()) {
@@ -366,7 +834,7 @@ internal class MessageGoalTracker(
         }
         val rec = MessageGoal.validateRecipient(goal, to, resolvedNumber)
         if (rec is ValidationResult.Invalid) return rec.reason
-        val draft = MessageGoal.validateDraft(goal, args.str("text"))
+        val draft = validateEffectiveDraft(args.str("text"))
         return (draft as? ValidationResult.Invalid)?.reason
     }
 
@@ -392,8 +860,34 @@ internal class MessageGoalTracker(
             channelArg = args.str("channel"),
             recipientArg = args.str("recipient"),
             messageArg = args.str("message"),
+            accountArg = args.str("account"),
+            profileArg = args.str("profile"),
         )
         return (check as? ValidationResult.Invalid)?.reason
+    }
+
+    private fun validateEffectiveDraft(draft: String?): ValidationResult {
+        if (approvedByUserEdit && approvedIntent != null) {
+            val text = draft?.trim().orEmpty()
+            return if (text.isBlank()) ValidationResult.Invalid("Draft message text is empty.") else ValidationResult.Valid
+        }
+        return MessageGoal.validateDraft(goal, draft)
+    }
+
+    suspend fun ensurePriorAttemptReconciled(toolName: String): String? {
+        if (!isSendAction(toolName)) return null
+        val existing = attemptStore.get(goal.goalKey) ?: return null
+        if (!existing.status.isAttempted || existing.reconciled) return null
+        val approvedRetry = reconcileAttempt?.invoke(existing) == true
+        if (approvedRetry) {
+            attemptStore.markReconciled(goal.goalKey)
+            return null
+        }
+        status = existing.status
+        attemptedBackend = existing.backend
+        observedEvidence = existing.evidence
+        lastReason = "Submission already recorded (${existing.status.name.lowercase()}). Reconcile before retrying."
+        return "No new send attempted. Previous attempt status is ${existing.status.name.lowercase()}. Reconcile the conversation before retrying."
     }
 
     suspend fun checkAndClaimSubmission(toolName: String): String? {
@@ -437,6 +931,9 @@ internal class MessageGoalTracker(
 
     fun markDenied(reason: String) {
         denied = true
+        approvedIntent = null
+        approvedByUserEdit = false
+        zeroEffectAfterApproval = false
         status = MessageDeliveryStatus.Denied
         lastReason = reason
     }
@@ -449,6 +946,7 @@ internal class MessageGoalTracker(
 
     fun onSendException(toolName: String, error: Throwable) {
         val msg = error.message ?: error::class.simpleName ?: "error"
+        zeroEffectAfterApproval = false
         status = MessageDeliveryStatus.Unknown
         attemptedBackend = toolName
         observedEvidence = msg
@@ -498,14 +996,19 @@ internal class MessageGoalTracker(
                 if (resolved == MessageDeliveryStatus.Blocked) {
                     attemptStore.update(MessageAttemptRecord(goal.goalKey, MessageDeliveryStatus.Blocked, toolName))
                     attemptStore.clearIfBlocked(goal.goalKey)
+                    markRouteUnavailable(toolName, args, reason = outcome.result)
                     if (toolName == "operate_phone" && args.str("attention").equals("quiet", ignoreCase = true)) {
                         quietAttemptFailed = true
                     }
                     if (!status.isAttempted) {
                         status = MessageDeliveryStatus.Blocked
                         lastReason = outcome.result
+                        if (approvedIntent != null) {
+                            zeroEffectAfterApproval = true
+                        }
                     }
                 } else {
+                    zeroEffectAfterApproval = false
                     attemptedBackend = toolName
                     observedEvidence = outcome.result
                     status = resolved
@@ -527,17 +1030,24 @@ internal class MessageGoalTracker(
 
     private fun handleContactLookup(result: String) {
         contactLookupPerformed = true
+        val skipVerifiedChatAmbiguity = goal.resolvedFromConversation &&
+            !goal.channel.isNullOrBlank() &&
+            !goal.channel.equals("SMS", ignoreCase = true)
         when {
             result.contains("More than one contact", ignoreCase = true) ||
                 result.contains("has more than one number", ignoreCase = true) ||
                 result.contains("No contact is exactly", ignoreCase = true) -> {
-                contactAmbiguous = true
-                contactLookupFailed = false
+                if (!skipVerifiedChatAmbiguity) {
+                    contactAmbiguous = true
+                    contactLookupFailed = false
+                }
             }
             result.contains("No contact matches", ignoreCase = true) ||
                 result.contains("Contacts permission is not granted", ignoreCase = true) -> {
-                contactLookupFailed = true
-                contactAmbiguous = false
+                if (!skipVerifiedChatAmbiguity) {
+                    contactLookupFailed = true
+                    contactAmbiguous = false
+                }
             }
             else -> {
                 val match = Regex("""^([^:\n]+):\s*([+\d][\d\s()-]{2,20})\s*$""", RegexOption.MULTILINE).find(result)
@@ -545,8 +1055,10 @@ internal class MessageGoalTracker(
                     val foundName = match.groupValues[1].trim()
                     val foundNum = match.groupValues[2].trim()
                     if (!goal.recipient.equals(foundName, ignoreCase = true)) {
-                        contactAmbiguous = true
-                        resolvedNumber = null
+                        if (!skipVerifiedChatAmbiguity) {
+                            contactAmbiguous = true
+                            resolvedNumber = null
+                        }
                         return
                     }
                     resolvedNumber = foundNum
@@ -568,6 +1080,10 @@ internal class MessageGoalTracker(
         val jsonText = result.substringAfter("User answered:", "").trim()
         if (jsonText.isEmpty()) return
         val obj = runCatching { json.parseToJsonElement(jsonText) as? JsonObject }.getOrNull() ?: return
+        val prevRecipient = goal.recipient
+        val prevChannel = goal.channel
+        val prevAccount = goal.account
+        val prevProfile = goal.profile
         for ((k, v) in obj) {
             val value = (v as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
             if (value.isBlank()) continue
@@ -578,8 +1094,12 @@ internal class MessageGoalTracker(
                 goal = goal.copy(channel = resolvedCh, channelConfirmed = true)
                 accountAmbiguous = checkAccountAmbiguity(goal, turnContextText)
             }
-            if (key in setOf("account", "sim", "profile")) {
+            if (key in setOf("account", "sim")) {
                 goal = goal.copy(account = value.lowercase())
+                accountAmbiguous = false
+            }
+            if (key == "profile") {
+                goal = goal.copy(profile = value.lowercase())
                 accountAmbiguous = false
             }
             if (key in setOf("recipient", "contact", "number", "to", "person", "choice")) {
@@ -597,6 +1117,13 @@ internal class MessageGoalTracker(
             if (value.contains("visible", ignoreCase = true) || value.contains("open with me", ignoreCase = true)) {
                 userExplicitlyChoseVisible = true
             }
+        }
+        if (goal.recipient != prevRecipient ||
+            goal.channel != prevChannel ||
+            goal.account != prevAccount ||
+            goal.profile != prevProfile
+        ) {
+            ambiguityNote = null
         }
     }
 

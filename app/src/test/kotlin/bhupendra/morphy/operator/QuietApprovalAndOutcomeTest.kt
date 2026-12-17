@@ -1,6 +1,11 @@
 package bhupendra.morphy.operator
 
+import bhupendra.morphy.agent.applyApprovalAnswer
+import bhupendra.morphy.agent.buildApprovalSurface
+import bhupendra.morphy.core.agent.Risk
+import bhupendra.morphy.core.agent.ToolSpec
 import bhupendra.morphy.core.agent.UserPrompter
+import bhupendra.morphy.core.agent.schema
 import bhupendra.morphy.core.operator.MessageStatus
 import bhupendra.morphy.core.operator.MessagingGoal
 import bhupendra.morphy.core.operator.OperatorResult
@@ -9,6 +14,8 @@ import bhupendra.morphy.core.surface.Surface
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -122,5 +129,28 @@ class QuietApprovalAndOutcomeTest {
 
         val stoppedBeforeSend = messagingToolOutcome(null, sendAttempted = false, isQuiet = true)
         assertEquals("blocked", stoppedBeforeSend.messageStatus)
+    }
+
+    @Test fun `send approval surface separates intent from transport and preserves edits`() {
+        val opSpec = ToolSpec("operate_phone", "Using your apps", schema { }, Risk.Act)
+        val opArgs = buildJsonObject {
+            put("task", "In WhatsApp, send Jalaj: How are you doing?")
+            put("channel", "WhatsApp")
+            put("recipient", "Jalaj")
+            put("account", "personal")
+            put("why_not_simpler", "notification unavailable")
+            put("attention", "quiet")
+        }
+        val (surface, textKey) = buildApprovalSurface(opSpec, opArgs, sending = true)
+        assertEquals("Okay to send?", surface.title)
+        assertFalse(surface.title!!.contains("Using your apps"))
+        val items = surface.blocks.filterIsInstance<Block.ListBlock>().single().items
+        assertEquals(listOf("Recipient" to "Jalaj", "App" to "WhatsApp", "Account" to "personal"), items.map { it.title to it.subtitle })
+        val input = surface.blocks.filterIsInstance<Block.Input>().single()
+        assertEquals("How are you doing?", input.initial)
+        assertEquals("message", textKey)
+
+        val edited = applyApprovalAnswer(opArgs, buildJsonObject { put("text", "Hey Jalaj, how are things?") }, textKey)
+        assertEquals("Hey Jalaj, how are things?", (edited["message"] as JsonPrimitive).content)
     }
 }

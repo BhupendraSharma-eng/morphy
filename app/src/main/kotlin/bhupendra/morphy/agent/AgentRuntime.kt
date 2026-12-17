@@ -260,24 +260,9 @@ class AgentRuntime(
     suspend fun approve(spec: ToolSpec, args: JsonObject, sending: Boolean = false): JsonObject? {
         // The autonomy dial decides what needs a yes; at Autonomous only the operator's money floor remains.
         if (!sending && !settings.state.value.autonomy.gatesAfterUntrusted(spec)) return args
-        val textKey = listOf("text", "body", "message", "reply").firstOrNull { (args[it] as? JsonPrimitive)?.isString == true }
-        val details = args.filterKeys { it != textKey }.mapNotNull { (k, v) ->
-            val value = (v as? JsonPrimitive)?.contentOrNull ?: v.toString()
-            if (value.isBlank()) null else Item(k.replace('_', ' ').replaceFirstChar { it.uppercase() }, value)
-        }
-        val surface = Surface(
-            title = "Okay to go ahead? ${spec.label}", icon = "🛡️", tone = Tone.Tertiary,
-            blocks = buildList {
-                add(Block.Text(if (sending) "Review the recipient, app and complete message before proceeding." else "This came up after I read content from the web or your notifications, so I'm checking with you first."))
-                if (details.isNotEmpty()) add(Block.ListBlock(details))
-                if (textKey != null) add(Block.Input(id = "text", kind = InputKind.LongText, label = "Message",
-                    initial = (args[textKey] as JsonPrimitive).content))
-            },
-            form = FormSpec(submitLabel = "Do it", cancelLabel = "Don't"),
-        )
+        val (surface, textKey) = buildApprovalSurface(spec, args, sending)
         val answer = prompt(surface) ?: return null
-        val edited = answer["text"]
-        return if (textKey != null && edited != null) JsonObject(args + (textKey to edited)) else args
+        return applyApprovalAnswer(args, answer, textKey)
     }
 
     /**
@@ -643,3 +628,85 @@ class AgentRuntime(
 
 /** The job that owns the open workspace id. Stop compares this id before it cancels. */
 private class LiveWorkspace(val id: String, val job: Job)
+
+internal fun buildApprovalSurface(
+    spec: ToolSpec,
+    args: JsonObject,
+    sending: Boolean,
+): Pair<Surface, String?> {
+    fun str(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+
+    val directTextKey = listOf("text", "body", "message", "reply").firstOrNull { str(it) != null }
+    val parsedGoal = if (sending && spec.name == "operate_phone") {
+        bhupendra.morphy.core.operator.MessagingGoal.parse(
+            task = str("task").orEmpty(),
+            channelArg = str("channel") ?: str("app"),
+            recipientArg = str("recipient") ?: str("to"),
+            draftArg = directTextKey?.let(::str),
+            accountArg = str("account"),
+            profileArg = str("profile"),
+        )
+    } else null
+
+    val initialDraft = directTextKey?.let(::str) ?: parsedGoal?.explicitDraft
+    val effectiveTextKey = directTextKey ?: if (sending && spec.name == "operate_phone" && initialDraft != null) "message" else null
+
+    val details = if (sending) {
+        buildList {
+            val recipient = str("recipient") ?: str("to") ?: parsedGoal?.recipient
+            val channel = str("channel") ?: str("app") ?: parsedGoal?.channel ?: if (spec.name == "send_sms") "SMS" else null
+            val account = str("account") ?: parsedGoal?.account
+            val profile = str("profile") ?: parsedGoal?.profile
+            recipient?.let { add(Item("Recipient", it)) }
+            channel?.let { add(Item("App", it)) }
+            account?.let { add(Item("Account", it)) }
+            if (profile != null && !profile.equals(account, ignoreCase = true)) {
+                add(Item("Profile", profile))
+            }
+            if (initialDraft == null) {
+                str("task")?.let { add(Item("Task", it)) }
+            }
+        }
+    } else {
+        args.filterKeys { it != directTextKey }.mapNotNull { (k, v) ->
+            val value = (v as? JsonPrimitive)?.contentOrNull ?: v.toString()
+            if (value.isBlank()) null else Item(k.replace('_', ' ').replaceFirstChar { it.uppercase() }, value)
+        }
+    }
+
+    val surface = Surface(
+        title = if (sending) "Okay to send?" else "Okay to go ahead? ${spec.label}",
+        icon = "🛡️",
+        tone = Tone.Tertiary,
+        blocks = buildList {
+            add(
+                Block.Text(
+                    if (sending) "Review the recipient, app and complete message before sending."
+                    else "This came up after I read content from the web or your notifications, so I'm checking with you first.",
+                ),
+            )
+            if (details.isNotEmpty()) add(Block.ListBlock(details))
+            if (initialDraft != null) {
+                add(
+                    Block.Input(
+                        id = "text",
+                        kind = InputKind.LongText,
+                        label = "Message",
+                        initial = initialDraft,
+                    ),
+                )
+            }
+        },
+        form = FormSpec(submitLabel = if (sending) "Send" else "Do it", cancelLabel = "Don't"),
+    )
+    return surface to effectiveTextKey
+}
+
+internal fun applyApprovalAnswer(
+    args: JsonObject,
+    answer: JsonObject,
+    textKey: String?,
+): JsonObject {
+    val edited = answer["text"]
+    return if (textKey != null && edited != null) JsonObject(args + (textKey to edited)) else args
+}

@@ -22,6 +22,7 @@ data class ReplyChatTarget(
     val app: String,
     val packageName: String = threadKey.substringBefore('/', ""),
     val seenAt: Long = 0L,
+    val profile: String? = null,
 )
 
 enum class DirectBlockReason {
@@ -138,11 +139,14 @@ fun resolveDirectReplyTarget(
     threadKey: String?,
     text: String?,
     targets: List<ReplyChatTarget>,
+    account: String? = null,
+    profile: String? = null,
 ): DirectReplyResolution {
     val cleanText = text?.trim().orEmpty()
     val cleanTo = to?.trim().orEmpty()
     val cleanChannel = channel?.trim().orEmpty()
     val cleanThread = threadKey?.trim().orEmpty()
+    val cleanProfile = (profile ?: account)?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
 
     if (cleanText.isEmpty() || (cleanTo.isEmpty() && cleanThread.isEmpty())) {
         return DirectReplyResolution.Blocked(
@@ -177,6 +181,13 @@ fun resolveDirectReplyTarget(
         if (cleanChannel.isNotEmpty() && !channelMatches(cleanChannel, chosen.app, chosen.packageName)) {
             return DirectReplyResolution.Blocked(
                 "Thread \"$cleanThread\" is on ${chosen.app}, not \"$cleanChannel\". Do not substitute another channel. Nothing was sent.",
+                DirectBlockReason.ChannelMismatch,
+                listOf(chosen),
+            )
+        }
+        if (cleanProfile != null && chosen.profile != null && !chosen.profile.equals(cleanProfile, ignoreCase = true)) {
+            return DirectReplyResolution.Blocked(
+                "Thread \"$cleanThread\" belongs to profile \"${chosen.profile}\", not \"$cleanProfile\". Nothing was sent.",
                 DirectBlockReason.ChannelMismatch,
                 listOf(chosen),
             )
@@ -221,22 +232,33 @@ fun resolveDirectReplyTarget(
                 exactMatches,
             )
         }
-        if (channelMatched.size > 1) {
-            val available = channelMatched.joinToString { "${it.conversation} (${it.app}) [${it.threadKey}]" }
+        val profileMatched = if (cleanProfile != null && channelMatched.any { it.profile != null }) {
+            channelMatched.filter { it.profile?.equals(cleanProfile, ignoreCase = true) == true }
+        } else channelMatched
+        if (profileMatched.isEmpty()) {
+            val available = channelMatched.joinToString { "${it.conversation} (${it.app}${it.profile?.let { p -> " · $p" } ?: ""})" }
             return DirectReplyResolution.Blocked(
-                "Multiple chats match \"$cleanTo\" on \"$cleanChannel\": $available. Ask which chat to use. Nothing was sent.",
-                DirectBlockReason.AmbiguousThread,
+                "No recent chat notification for \"$cleanTo\" on \"$cleanChannel\" ($cleanProfile) (found: $available). Nothing was sent.",
+                DirectBlockReason.ChannelMismatch,
                 channelMatched,
             )
         }
-        return DirectReplyResolution.Resolved(channelMatched.single())
+        if (profileMatched.size > 1) {
+            val available = profileMatched.joinToString { "${it.conversation} (${it.app}${it.profile?.let { p -> " · $p" } ?: ""}) [${it.threadKey}]" }
+            return DirectReplyResolution.Blocked(
+                "Multiple chats match \"$cleanTo\" on \"$cleanChannel\": $available. Ask which chat to use. Nothing was sent.",
+                DirectBlockReason.AmbiguousThread,
+                profileMatched,
+            )
+        }
+        return DirectReplyResolution.Resolved(profileMatched.single())
     }
 
     if (exactMatches.size > 1) {
         val distinctApps = exactMatches.map { normalizeChannelToken(it.app) }.distinct()
         val reason = if (distinctApps.size > 1) DirectBlockReason.AmbiguousChannel else DirectBlockReason.AmbiguousRecipient
         val available = exactMatches.joinToString {
-            if (distinctApps.size > 1) "${it.conversation} (${it.app})" else "${it.conversation} (${it.app}) [${it.threadKey}]"
+            if (distinctApps.size > 1) "${it.conversation} (${it.app})" else "${it.conversation} (${it.app}${it.profile?.let { p -> " · $p" } ?: ""}) [${it.threadKey}]"
         }
         return DirectReplyResolution.Blocked(
             "Ambiguous recipient \"$cleanTo\" across multiple chats: $available. Ask which channel or chat to use. Nothing was sent.",
@@ -245,7 +267,15 @@ fun resolveDirectReplyTarget(
         )
     }
 
-    return DirectReplyResolution.Resolved(exactMatches.single())
+    val single = exactMatches.single()
+    if (cleanProfile != null && single.profile != null && !single.profile.equals(cleanProfile, ignoreCase = true)) {
+        return DirectReplyResolution.Blocked(
+            "Recent chat for \"$cleanTo\" (${single.app}) is on profile \"${single.profile}\", not \"$cleanProfile\". Nothing was sent.",
+            DirectBlockReason.ChannelMismatch,
+            exactMatches,
+        )
+    }
+    return DirectReplyResolution.Resolved(single)
 }
 
 fun formatDirectReplyOutcome(target: ReplyChatTarget, dispatch: DirectSendDispatch): DirectMessageResult =

@@ -40,10 +40,12 @@ data class StructuredMessageGoal(
     val recipient: String? = null,
     val channel: String? = null,
     val account: String? = null,
+    val profile: String? = null,
     val contentClauses: List<MessageClause> = emptyList(),
     val explicitSendVerb: Boolean = false,
     val isReply: Boolean = false,
     val channelConfirmed: Boolean = channel != null,
+    val resolvedFromConversation: Boolean = false,
 ) {
     val isMessaging: Boolean get() = intent != MessageIntent.None
     val requiresSend: Boolean get() = intent == MessageIntent.Send
@@ -118,22 +120,22 @@ object MessageGoal {
             RegexOption.IGNORE_CASE,
         ),
         Regex(
-            """^\s*(?:please\s+|can you\s+|could you\s+|would you\s+)?(?:text|message|whatsapp|telegram|signal|sms|ping|dm|reply(?:\s+to)?)\s+(?!me\b|us\b|you\b|back\s*$|from\b|notification\b|notifications\b)[\p{L}\d+]""",
+            """^\s*(?:please\s+|can you\s+|could you\s+|would you\s+)?(?:(?:in|on|via)\s+\w+(?:\s+\w+)?[,\s]+)?(?:text|message|whatsapp|telegram|signal|sms|ping|dm|reply(?:\s+to)?)\s+(?!me\b|us\b|you\b|back\s*$|from\b|notification\b|notifications\b)[\p{L}\d+]""",
             RegexOption.IGNORE_CASE,
         ),
         Regex(
-            """^\s*(?:please\s+|can you\s+|could you\s+|would you\s+)?(?:tell|ask|let)\s+(?!me\b|us\b|yourself\b|the\s+user\b|a\s+joke\b|a\s+story\b|the\s+time\b)[\p{L}][\p{L}\d.'-]*(?:\s+[\p{L}\d.'-]+)?\s+(?:hi|hello|hey|that|about|if|whether|how|when|where|why|what|to|know)\b""",
+            """^\s*(?:please\s+|can you\s+|could you\s+|would you\s+)?(?:(?:in|on|via)\s+\w+(?:\s+\w+)?[,\s]+)?(?:tell|ask|let)\s+(?!me\b|us\b|yourself\b|the\s+user\b|a\s+joke\b|a\s+story\b|the\s+time\b)[\p{L}][\p{L}\d.'-]*(?:\s+[\p{L}\d.'-]+)?\s+(?:hi|hello|hey|that|about|if|whether|how|when|where|why|what|to|know)\b""",
             RegexOption.IGNORE_CASE,
         ),
         Regex(
-            """^\s*(?:please\s+|can you\s+|could you\s+|would you\s+)?say\s+(?:hi|hello|hey|thanks|thank\s+you|sorry|good\s+\w+)\s+to\s+[\p{L}\d+]""",
+            """^\s*(?:please\s+|can you\s+|could you\s+|would you\s+)?(?:(?:in|on|via)\s+\w+(?:\s+\w+)?[,\s]+)?say\s+(?:hi|hello|hey|thanks|thank\s+you|sorry|good\s+\w+)\s+to\s+[\p{L}\d+]""",
             RegexOption.IGNORE_CASE,
         ),
     )
 
     private val greetingRegex = Regex("""\b(hi+|hello+|hey+|helo+|namaste|hola|greetings|good\s+(?:morning|afternoon|evening|night))\b""", RegexOption.IGNORE_CASE)
     private val wellBeingRegex = Regex(
-        """\b(?:how\s+(?:are\s+you(?:\s+doing)?|is\s+(?:he|she|it|things|everything)(?:\s+doing|\s+going)?|he'?s\s+doing|he\s+is\s+doing|she\s+is\s+doing|she'?s\s+doing|he\s+is\s+doing|she\s+is\s+doing|you\s+doing|you\s+been|have\s+you\s+been|r\s+u|is\s+it\s+going|'s\s+it\s+going|ya\s+doing)|doing\s+well|kaise\s+ho|kya\s+haal)\b""",
+        """\b(?:how(?:'s\s+(?:it\s+going|everything|things)|\s+(?:are\s+you(?:\s+doing)?|is\s+(?:he|she|it|things|everything)(?:\s+doing|\s+going)?|he'?s\s+doing|he\s+is\s+doing|she\s+is\s+doing|she'?s\s+doing|you\s+doing|you\s+been|have\s+you\s+been|r\s+u|is\s+it\s+going|'s\s+it\s+going|ya\s+doing))|doing\s+well|kaise\s+ho|kya\s+haal)\b""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -221,7 +223,7 @@ object MessageGoal {
 
         val clauses = if (intent == MessageIntent.Open) emptyList() else extractClauses(clean, recipient, resolvedChannel)
         val explicitSendVerb = Regex("""\bsend\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)
-        val isReply = Regex("""^\s*(?:please\s+|can you\s+|could you\s+|would you\s+)?reply\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)
+        val isReply = Regex("""^\s*(?:please\s+|can you\s+|could you\s+|would you\s+)?(?:(?:in|on|via)\s+\w+(?:\s+\w+)?[,\s]+)?reply\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)
 
         return StructuredMessageGoal(
             rawRequest = clean,
@@ -306,14 +308,16 @@ object MessageGoal {
 
     private fun extractRecipient(text: String): String? {
         val patterns = listOf(
+            // "reply to Jalaj ..."
+            Regex("""\breply(?:\s+to)?\s+([+\d][\d\s()-]{2,18}|\p{L}[\p{L}\d.'-]*(?:\s+\p{L}[\p{L}\d.'-]*)?)(?=\s+(?:on|in|via|using|from|and|that|saying|asking|telling|with|:|,|$)|\s*[:,]|$)""", RegexOption.IGNORE_CASE),
             // "send hi to Jalaj and...", "send a message to Jalaj saying..."
             Regex("""\b(?:send|say)\b.*?\bto\s+([+\d][\d\s()-]{2,18}|\p{L}[\p{L}\d.'-]*(?:\s+\p{L}[\p{L}\d.'-]*)?)(?=\s+(?:on|in|via|using|from|and|that|saying|asking|telling|:|,|$)|\s*[:,!?]|$)""", RegexOption.IGNORE_CASE),
             // "In WhatsApp, send Maa: hello" / "send Jalaj: Hi..." / "text Sam yo"
             Regex("""\b(?:send|message|text|whatsapp|telegram|signal|sms|ping|dm|tell|ask)\s+(?:to\s+)?([+\d][\d\s()-]{2,18}|\p{L}[\p{L}\d.'-]*(?:\s+\p{L}[\p{L}\d.'-]*)?)(?=\s*[:,"'“]|\s+(?:on|in|via|using|from|that|saying|asking|telling|hi|hello|hey|how|about|if|whether|to|and|i|i'm|i'll|i'd|we|we're|please|thanks|thank|sorry|happy|good|yo)\b|\s*$)""", RegexOption.IGNORE_CASE),
+            // Fallback single-token recipient after reply
+            Regex("""\breply(?:\s+to)?\s+([+\d][\d-]{2,18}|\p{L}[\p{L}\d.'-]*)\b""", RegexOption.IGNORE_CASE),
             // Fallback single-token recipient after messaging verb ("text Jalaj something")
             Regex("""\b(?:send|message|text|whatsapp|telegram|signal|sms|ping|dm|tell|ask)\s+(?:to\s+)?([+\d][\d-]{2,18}|\p{L}[\p{L}\d.'-]*)\b""", RegexOption.IGNORE_CASE),
-            // "reply to Jalaj ..."
-            Regex("""\breply(?:\s+to)?\s+([+\d][\d\s()-]{2,18}|\p{L}[\p{L}\d.'-]*(?:\s+\p{L}[\p{L}\d.'-]*)?)(?=\s+(?:on|in|via|that|saying|with|:|,|$)|\s*[:,]|$)""", RegexOption.IGNORE_CASE),
             // "draft a message to Jalaj..."
             Regex("""\b(?:message|text|note|msg|email)\s+(?:to|for)\s+([+\d][\d\s()-]{2,18}|\p{L}[\p{L}\d.'-]*(?:\s+\p{L}[\p{L}\d.'-]*)?)(?=\s+(?:on|in|via|using|from|saying|asking|that|about|:|,|and|$)|\s*[:,]|$)""", RegexOption.IGNORE_CASE),
         )
@@ -331,7 +335,12 @@ object MessageGoal {
         // Strip trailing channel/clause prepositions if captured greedily
         s = s.replace(Regex("""\s+(?:on|in|via|using|from|and|that|saying|asking|telling)\b.*$""", RegexOption.IGNORE_CASE), "").trim()
         val lower = s.lowercase()
-        if (lower in setOf("hi", "hello", "hey", "a", "an", "the", "message", "text", "sms", "whatsapp", "him", "her", "them", "me", "us", "someone")) {
+        if (lower in setOf(
+                "hi", "hello", "hey", "a", "an", "the", "message", "text", "sms", "whatsapp",
+                "him", "her", "them", "me", "us", "someone", "back", "notification", "notifications",
+                "if", "whether", "what", "when", "where", "why", "how", "that", "this",
+            )
+        ) {
             return null
         }
         return s.takeIf { it.isNotBlank() }
@@ -379,7 +388,7 @@ object MessageGoal {
             p = p.replace(Regex("""^(?:(?:a|an)\s+)?(?:whatsapp|telegram|signal|sms|text|message|note|msg)\s+""", RegexOption.IGNORE_CASE), "")
             p = p.replace(Regex("""^(?:saying|asking|telling|that|about)\s+""", RegexOption.IGNORE_CASE), "")
             p = p.trim().trimEnd('.', ',', ';')
-            if (p.isNotBlank()) {
+            if (p.isNotBlank() && p.lowercase() !in setOf("him", "her", "them", "me", "us", "it")) {
                 clauses += buildClause(p)
             }
         }
@@ -485,12 +494,32 @@ object MessageGoal {
         return ValidationResult.Valid
     }
 
+    fun validateAccount(
+        goal: StructuredMessageGoal,
+        accountArg: String?,
+        profileArg: String? = null,
+    ): ValidationResult {
+        val expectedAcct = goal.account?.trim()?.takeIf { it.isNotBlank() }
+        val actualAcct = accountArg?.trim()?.takeIf { it.isNotBlank() }
+        if (expectedAcct != null && actualAcct != null && !expectedAcct.equals(actualAcct, ignoreCase = true)) {
+            return ValidationResult.Invalid("Account mismatch: expected '$expectedAcct', got '$actualAcct'.")
+        }
+        val expectedProfile = goal.profile?.trim()?.takeIf { it.isNotBlank() }
+        val actualProfile = profileArg?.trim()?.takeIf { it.isNotBlank() }
+        if (expectedProfile != null && actualProfile != null && !expectedProfile.equals(actualProfile, ignoreCase = true)) {
+            return ValidationResult.Invalid("Profile mismatch: expected '$expectedProfile', got '$actualProfile'.")
+        }
+        return ValidationResult.Valid
+    }
+
     fun validateOperatorTask(
         goal: StructuredMessageGoal,
         task: String?,
         channelArg: String? = null,
         recipientArg: String? = null,
         messageArg: String? = null,
+        accountArg: String? = null,
+        profileArg: String? = null,
     ): ValidationResult {
         val t = task?.trim().orEmpty()
         if (t.isBlank()) return ValidationResult.Invalid("operate_phone task is empty.")
@@ -515,8 +544,10 @@ object MessageGoal {
             }
         }
 
-        // Check account if specified
-        if (goal.account != null && !t.contains(goal.account, ignoreCase = true)) {
+        // Check account and profile if specified
+        val acctCheck = validateAccount(goal, accountArg, profileArg)
+        if (acctCheck is ValidationResult.Invalid) return acctCheck
+        if (goal.account != null && accountArg.isNullOrBlank() && !t.contains(goal.account, ignoreCase = true)) {
             return ValidationResult.Invalid(
                 "operate_phone task must preserve the requested account (${goal.account}).",
             )

@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.telephony.SmsManager
+import bhupendra.morphy.core.agent.PreflightableTool
 import bhupendra.morphy.core.agent.Risk
+import bhupendra.morphy.core.agent.RoutePreflightResult
 import bhupendra.morphy.core.agent.Tool
 import bhupendra.morphy.core.agent.ToolOutcome
 import bhupendra.morphy.core.agent.ToolSpec
@@ -164,7 +166,7 @@ class DirectSmsTools(
     private val launchComposeSms: (to: String, text: String) -> Boolean,
     private val smsPermissionCard: () -> Surface,
 ) {
-    val sendSms: Tool = object : Tool {
+    val sendSms: Tool = object : PreflightableTool {
         override val spec = ToolSpec(
             name = "send_sms",
             label = "Sending SMS",
@@ -177,8 +179,52 @@ class DirectSmsTools(
                 string("to", "Exact phone number")
                 string("text", "Complete message body")
                 string("channel", "Optional requested channel; only SMS is allowed here")
+                string("account", "Optional SIM or account if multiple exist")
             },
         )
+
+        override suspend fun preflight(args: JsonObject): RoutePreflightResult {
+            val channel = args.s("channel") ?: args.s("app")
+            when (val check = validateSmsChannel(channel)) {
+                is SmsChannelValidation.Blocked -> return RoutePreflightResult(
+                    available = false,
+                    reason = check.message,
+                    unavailableForTurn = true,
+                )
+                SmsChannelValidation.Allowed -> Unit
+            }
+            val to = when (val parsed = smsAddress(args.s("to"))) {
+                is DialRequest.Rejected -> return RoutePreflightResult(
+                    available = false,
+                    reason = parsed.message,
+                    unavailableForTurn = false,
+                )
+                is DialRequest.Number -> parsed.shown
+            }
+            val text = args.s("text")?.trim().orEmpty()
+            if (text.isEmpty()) {
+                return RoutePreflightResult(
+                    available = false,
+                    reason = "The text is empty, so I didn't send it.",
+                    unavailableForTurn = false,
+                )
+            }
+            if (!hasSendSmsPermission()) {
+                return RoutePreflightResult(
+                    available = false,
+                    reason = "Morphy can't send SMS yet; a card asks the user to allow it.",
+                    surface = smsPermissionCard(),
+                    unavailableForTurn = true,
+                )
+            }
+            return RoutePreflightResult(
+                available = true,
+                resolvedRecipient = to,
+                resolvedChannel = "SMS",
+                resolvedAccount = args.s("account"),
+                resolvedNumber = to,
+            )
+        }
 
         override suspend fun run(args: JsonObject): ToolOutcome {
             val channel = args.s("channel") ?: args.s("app")
@@ -206,7 +252,7 @@ class DirectSmsTools(
         }
     }
 
-    val composeSms: Tool = object : Tool {
+    val composeSms: Tool = object : PreflightableTool {
         override val spec = ToolSpec(
             name = "compose_message",
             label = "Writing a message",
@@ -219,6 +265,23 @@ class DirectSmsTools(
                 string("channel", "Optional requested channel; only SMS is allowed here")
             },
         )
+
+        override suspend fun preflight(args: JsonObject): RoutePreflightResult {
+            val channel = args.s("channel") ?: args.s("app")
+            return when (val check = validateComposeSms(args.s("to"), args.s("text"), channel)) {
+                is ComposeSmsValidation.Blocked -> RoutePreflightResult(
+                    available = false,
+                    reason = check.message,
+                    unavailableForTurn = !channel.isNullOrBlank() && validateSmsChannel(channel) is SmsChannelValidation.Blocked,
+                )
+                is ComposeSmsValidation.Ready -> RoutePreflightResult(
+                    available = true,
+                    resolvedRecipient = check.to,
+                    resolvedChannel = "SMS",
+                    resolvedNumber = check.to,
+                )
+            }
+        }
 
         override suspend fun run(args: JsonObject): ToolOutcome {
             val channel = args.s("channel") ?: args.s("app")

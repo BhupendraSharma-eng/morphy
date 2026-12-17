@@ -45,22 +45,33 @@ class Ledger(context: Context) {
     /** Decorates a tool so its runs are recorded with the origin found in the coroutine context. */
     fun wrap(tool: Tool): Tool {
         if (tool.spec.risk == Risk.Read || tool.spec.terminal) return tool
-        return object : Tool {
-            override val spec = tool.spec
-            override suspend fun run(args: JsonObject): ToolOutcome {
-                val origin = currentCoroutineContext()[OriginElement]?.origin ?: Origin.User
-                val turn = currentCoroutineContext()[MessageTurn]
-                val direct = spec.name == "send_sms" || spec.name == "reply_in_chat"
-                val out = if (turn != null && (direct || ((turn.messaging || turn.trackedKey() != null) && spec.name == "operate_phone"))) {
-                    attempts.run(turn,
-                        refused = ToolOutcome("No new send attempted. Check the previous attempt before repeating.", messageStatus = "unknown"),
-                        blocked = { it.messageStatus == "blocked" },
-                    ) { tool.run(args) }
-                } else tool.run(args)
-                record(origin, tool.spec.label, args.toString(), out.result)
-                return out
+        return if (tool is bhupendra.morphy.core.agent.PreflightableTool) {
+            object : bhupendra.morphy.core.agent.PreflightableTool {
+                override val spec = tool.spec
+                override suspend fun preflight(args: JsonObject) = tool.preflight(args)
+                override suspend fun run(args: JsonObject): ToolOutcome = runLogged(tool, args)
+            }
+        } else {
+            object : Tool {
+                override val spec = tool.spec
+                override suspend fun run(args: JsonObject): ToolOutcome = runLogged(tool, args)
             }
         }
+    }
+
+    private suspend fun runLogged(tool: Tool, args: JsonObject): ToolOutcome {
+        val origin = currentCoroutineContext()[OriginElement]?.origin ?: Origin.User
+        val turn = currentCoroutineContext()[MessageTurn]
+        val spec = tool.spec
+        val direct = spec.name == "send_sms" || spec.name == "reply_in_chat"
+        val out = if (turn != null && (direct || ((turn.messaging || turn.trackedKey() != null) && spec.name == "operate_phone"))) {
+            attempts.run(turn,
+                refused = ToolOutcome("No new send attempted. Check the previous attempt before repeating.", messageStatus = "unknown"),
+                blocked = { it.messageStatus == "blocked" },
+            ) { tool.run(args) }
+        } else tool.run(args)
+        record(origin, tool.spec.label, args.toString(), out.result)
+        return out
     }
 
     private fun encode(list: List<LedgerEntry>) = JsonArray(list.map {

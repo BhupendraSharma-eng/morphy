@@ -1,6 +1,9 @@
 package bhupendra.morphy.operator
 
+import bhupendra.morphy.core.agent.ApprovedSendContext
+import bhupendra.morphy.core.agent.PreflightableTool
 import bhupendra.morphy.core.agent.Risk
+import bhupendra.morphy.core.agent.RoutePreflightResult
 import bhupendra.morphy.core.agent.Tool
 import bhupendra.morphy.core.agent.ToolOutcome
 import bhupendra.morphy.core.agent.ToolSpec
@@ -64,7 +67,7 @@ class OperatorTool(
     private val catalog: bhupendra.morphy.device.AppCatalog? = null,
     private val notifierProvider: () -> bhupendra.morphy.agent.TaskNotifier? = { null },
     private val prompter: UserPrompter? = null,
-) : Tool {
+) : PreflightableTool {
 
     override val spec = ToolSpec(
         name = "operate_phone",
@@ -80,6 +83,7 @@ class OperatorTool(
             string("channel", "Messaging app/channel if known (e.g. WhatsApp, Telegram). Never infer SMS.")
             string("recipient", "Exact recipient name when sending a message")
             string("message", "Complete message draft preserving every clause of the request")
+            string("account", "Optional account or profile (e.g. 'work', 'personal')")
             string("why_not_simpler", "One line: which faster routes you considered (direct tools, app actions, deep links) " +
                 "and why they can't do this")
             string("attention", "quiet or visible. Omit unless the user explicitly chose that mode.", listOf("quiet", "visible"))
@@ -88,6 +92,164 @@ class OperatorTool(
                 "a form to finish).", listOf("home", "app"))
         },
     )
+
+    override suspend fun preflight(args: JsonObject): RoutePreflightResult {
+        val task = (args["task"] as? JsonPrimitive)?.contentOrNull
+            ?: return RoutePreflightResult(available = false, reason = "Error: task required", unavailableForTurn = false)
+        val why = (args["why_not_simpler"] as? JsonPrimitive)?.contentOrNull
+        val attention = parseAttention((args["attention"] as? JsonPrimitive)?.contentOrNull)
+        val initialGoal = MessagingGoal.parse(
+            task = task,
+            channelArg = (args["channel"] as? JsonPrimitive)?.contentOrNull,
+            recipientArg = (args["recipient"] as? JsonPrimitive)?.contentOrNull,
+            draftArg = (args["message"] as? JsonPrimitive)?.contentOrNull,
+            accountArg = (args["account"] as? JsonPrimitive)?.contentOrNull,
+            profileArg = (args["profile"] as? JsonPrimitive)?.contentOrNull,
+        )
+        val isMessaging = initialGoal != null || bhupendra.morphy.core.agent.MessageGoal.requested(task)
+        if (attention == Attention.Visible &&
+            kotlin.coroutines.coroutineContext[VisibleChoice]?.request !== args
+        ) {
+            val out = rejectedOutcome(
+                RouteDecision.Rejected(
+                    ReasonCode.CONSENT_REQUIRED,
+                    "Morphy needs your permission to operate the visible screen.",
+                    "Choose Open with me to start, or Cancel to keep using your phone.",
+                ),
+                task,
+                why,
+                isMessaging,
+            )
+            return RoutePreflightResult(available = false, reason = out.result, surface = out.surface, unavailableForTurn = true)
+        }
+        if (isMessaging && initialGoal != null) {
+            if (initialGoal.recipient.isNullOrBlank()) {
+                return RoutePreflightResult(
+                    available = false,
+                    reason = "Recipient is missing. Ask who should receive this message before operating the app.",
+                    unavailableForTurn = false,
+                )
+            }
+            if (initialGoal.explicitDraft.isNullOrBlank() && initialGoal.clauses.isEmpty()) {
+                return RoutePreflightResult(
+                    available = false,
+                    reason = "Message content is missing. Ask what the user wants to say before opening the chat.",
+                    unavailableForTurn = false,
+                )
+            }
+            if (initialGoal.channel == null) {
+                return RoutePreflightResult(
+                    available = false,
+                    reason = "Channel is ambiguous for this message. Ask the user which app or channel to use before acting (never assume SMS).",
+                    clarificationNeeded = true,
+                    unavailableForTurn = false,
+                )
+            }
+        }
+        val offerStructured = !isMessaging &&
+            attention != Attention.Visible && why.isNullOrBlank() &&
+            !bhupendra.morphy.device.ToolTiers.recentlyLooked()
+        val facts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { routeFacts(task) }
+        val decision = selectRoute(
+            facts.copy(explicitAttention = attention, structuredDeclined = !offerStructured),
+        )
+        return when (decision.backendNeed()) {
+            bhupendra.morphy.core.operator.ScreenBackendNeed.None -> when (decision) {
+                is RouteDecision.Structured -> {
+                    val out = structuredOutcome(decision, isMessaging)
+                    RoutePreflightResult(available = false, reason = out.result, unavailableForTurn = isMessaging)
+                }
+                is RouteDecision.Rejected -> {
+                    val out = rejectedOutcome(decision, task, why, isMessaging)
+                    RoutePreflightResult(
+                        available = false,
+                        reason = out.result,
+                        surface = out.surface,
+                        unavailableForTurn = decision.code != ReasonCode.BUSY,
+                    )
+                }
+                else -> {
+                    val out = rejectedOutcome(
+                        afterQuietFailure(ReasonCode.UNSUPPORTED, "This route does not use the screen."),
+                        task,
+                        why,
+                        isMessaging,
+                    )
+                    RoutePreflightResult(available = false, reason = out.result, surface = out.surface, unavailableForTurn = true)
+                }
+            }
+            bhupendra.morphy.core.operator.ScreenBackendNeed.QuietHost -> {
+                if (context == null) {
+                    val out = rejectedOutcome(afterQuietFailure(ReasonCode.HOST_UNAVAILABLE, "No quiet session context is available."), task, why, isMessaging)
+                    return RoutePreflightResult(available = false, reason = out.result, surface = out.surface, unavailableForTurn = true)
+                }
+                if (settings.state.value.provider() == null) {
+                    val out = rejectedOutcome(afterQuietFailure(ReasonCode.UNSUPPORTED, "No AI brain connected."), task, why, isMessaging)
+                    return RoutePreflightResult(available = false, reason = out.result, surface = out.surface, unavailableForTurn = true)
+                }
+                when (val target = resolveTargetAppResult(task, initialGoal?.channel, initialGoal?.account, initialGoal?.profile)) {
+                    is TargetAppResolution.Ambiguous -> RoutePreflightResult(
+                        available = false,
+                        reason = "Multiple profiles or apps match ${initialGoal?.channel ?: "that app"}: ${target.candidates.joinToString(", ")}. Ask the user which account or profile to use.",
+                        clarificationNeeded = true,
+                        unavailableForTurn = false,
+                    )
+                    is TargetAppResolution.Missing -> {
+                        val out = rejectedOutcome(afterQuietFailure(ReasonCode.UNSUPPORTED, target.reason), task, why, isMessaging)
+                        RoutePreflightResult(available = false, reason = out.result, surface = out.surface, unavailableForTurn = true)
+                    }
+                    is TargetAppResolution.Resolved -> RoutePreflightResult(
+                        available = true,
+                        resolvedRecipient = initialGoal?.recipient,
+                        resolvedChannel = initialGoal?.channel ?: target.entry.matchName,
+                        resolvedAccount = initialGoal?.account,
+                        resolvedProfile = target.profile ?: initialGoal?.profile,
+                    )
+                }
+            }
+            bhupendra.morphy.core.operator.ScreenBackendNeed.VisibleAccessibility -> {
+                if (OperatorService.instance == null) {
+                    return RoutePreflightResult(
+                        available = false,
+                        reason = "Operator mode isn't enabled. A card asking the user to turn it on is shown.",
+                        surface = Surface(
+                            title = "Let me use your apps",
+                            icon = "🦾",
+                            tone = Tone.Primary,
+                            blocks = listOf(
+                                Block.Text("Turn on **Morphy operator** in Accessibility settings and I can do things inside your apps — " +
+                                    "step by step, shown on screen, asking before anything irreversible."),
+                                Block.Buttons(listOf(ButtonSpec("Open settings", Action.RequestPermission(ENABLE), ButtonStyle.Filled))),
+                            ),
+                        ),
+                        unavailableForTurn = true,
+                    )
+                }
+                if (settings.state.value.provider() == null) {
+                    return RoutePreflightResult(available = false, reason = "No AI brain connected.", unavailableForTurn = true)
+                }
+                val resolvedProfile = if (isMessaging && initialGoal?.channel != null) {
+                    when (val target = resolveTargetAppResult(task, initialGoal.channel, initialGoal.account, initialGoal.profile)) {
+                        is TargetAppResolution.Ambiguous -> return RoutePreflightResult(
+                            available = false,
+                            reason = "Multiple profiles or apps match ${initialGoal.channel}: ${target.candidates.joinToString(", ")}. Ask the user which account or profile to use.",
+                            clarificationNeeded = true,
+                            unavailableForTurn = false,
+                        )
+                        is TargetAppResolution.Resolved -> target.profile
+                        is TargetAppResolution.Missing -> null
+                    }
+                } else null
+                RoutePreflightResult(
+                    available = true,
+                    resolvedRecipient = initialGoal?.recipient,
+                    resolvedChannel = initialGoal?.channel,
+                    resolvedAccount = initialGoal?.account,
+                    resolvedProfile = resolvedProfile ?: initialGoal?.profile,
+                )
+            }
+        }
+    }
 
     override suspend fun run(args: JsonObject): ToolOutcome {
         val task = (args["task"] as? JsonPrimitive)?.contentOrNull ?: return ToolOutcome("Error: task required")
@@ -98,6 +260,8 @@ class OperatorTool(
             channelArg = (args["channel"] as? JsonPrimitive)?.contentOrNull,
             recipientArg = (args["recipient"] as? JsonPrimitive)?.contentOrNull,
             draftArg = (args["message"] as? JsonPrimitive)?.contentOrNull,
+            accountArg = (args["account"] as? JsonPrimitive)?.contentOrNull,
+            profileArg = (args["profile"] as? JsonPrimitive)?.contentOrNull,
         )
         val isMessaging = initialGoal != null || bhupendra.morphy.core.agent.MessageGoal.requested(task)
         // Tool arguments are model-controlled. Only a tap in Morphy's own UI can confirm.
@@ -112,25 +276,48 @@ class OperatorTool(
         }
         var effectiveGoal = initialGoal
         var effectiveTask = task
-        if (isMessaging && initialGoal != null) {
-            if (initialGoal.recipient.isNullOrBlank()) {
+        val approvedCtx = kotlin.coroutines.coroutineContext[ApprovedSendContext]?.intent
+        if (approvedCtx != null && effectiveGoal != null) {
+            val updated = effectiveGoal.copy(
+                recipient = approvedCtx.recipient ?: effectiveGoal.recipient,
+                channel = approvedCtx.channel ?: effectiveGoal.channel,
+                account = effectiveGoal.account ?: approvedCtx.account,
+                profile = effectiveGoal.profile ?: approvedCtx.profile,
+                explicitDraft = approvedCtx.draft,
+                clauses = MessagingGoal.buildClauses(approvedCtx.draft, isExplicitLiteral = true),
+            )
+            effectiveGoal = updated
+            if (!effectiveTask.contains(approvedCtx.draft)) {
+                effectiveTask = buildString {
+                    updated.channel?.let { append("In $it, ") }
+                    append("send ")
+                    append(updated.recipient ?: "the recipient")
+                    updated.account?.let { append(" (using $it account)") }
+                    append(": ")
+                    append(approvedCtx.draft)
+                }
+            }
+        }
+        val activeGoal = effectiveGoal
+        if (isMessaging && activeGoal != null) {
+            if (activeGoal.recipient.isNullOrBlank()) {
                 return ToolOutcome(
                     "Recipient is missing. Ask who should receive this message before operating the app.",
                     messageStatus = MessageStatus.Blocked.wire,
                 )
             }
-            if (initialGoal.explicitDraft.isNullOrBlank() && initialGoal.clauses.isEmpty()) {
+            if (activeGoal.explicitDraft.isNullOrBlank() && activeGoal.clauses.isEmpty()) {
                 return ToolOutcome(
                     "Message content is missing. Ask what the user wants to say before opening the chat.",
                     messageStatus = MessageStatus.Blocked.wire,
                 )
             }
-            if (initialGoal.channel == null) {
+            if (activeGoal.channel == null) {
                 val installedLabels = catalog?.apps?.value?.map { it.label }.orEmpty()
-                when (val resolved = resolveMessagingChannel(initialGoal, installedLabels, resolvePrompter())) {
+                when (val resolved = resolveMessagingChannel(activeGoal, installedLabels, resolvePrompter())) {
                     is ChannelResolution.Resolved -> {
-                        effectiveGoal = initialGoal.copy(channel = resolved.channel)
-                        effectiveTask = "In ${resolved.channel}: $task"
+                        effectiveGoal = activeGoal.copy(channel = resolved.channel)
+                        effectiveTask = "In ${resolved.channel}: $effectiveTask"
                     }
                     is ChannelResolution.NeedsClarification -> return ToolOutcome(
                         resolved.message,
@@ -141,6 +328,10 @@ class OperatorTool(
                         messageStatus = MessageStatus.Blocked.wire,
                     )
                 }
+            }
+            val acct = activeGoal.account
+            if (acct != null && !effectiveTask.contains(acct, ignoreCase = true)) {
+                effectiveTask = "$effectiveTask (account: $acct)"
             }
         }
         // Don't consume the one-time shortcut offer when the user already chose the visible backend.
@@ -230,10 +421,19 @@ class OperatorTool(
             afterQuietFailure(ReasonCode.UNSUPPORTED, "No AI brain connected."),
             task, why, messaging,
         )
-        val targetApp = resolveTargetApp(task, goal?.channel) ?: return rejectedOutcome(
-            afterQuietFailure(ReasonCode.UNSUPPORTED, "Could not identify which app to open on the virtual display."),
-            task, why, messaging,
-        )
+        val targetApp = when (val resolved = resolveTargetAppResult(task, goal?.channel, goal?.account, goal?.profile)) {
+            is TargetAppResolution.Resolved -> resolved.entry
+            is TargetAppResolution.Ambiguous -> return ToolOutcome(
+                "Multiple profiles or apps match ${goal?.channel ?: "that app"}: ${resolved.candidates.joinToString(", ")}. Ask the user which account or profile to use.",
+                messageStatus = if (messaging) MessageStatus.Blocked.wire else null,
+            )
+            is TargetAppResolution.Missing -> return rejectedOutcome(
+                afterQuietFailure(ReasonCode.UNSUPPORTED, resolved.reason),
+                task,
+                why,
+                messaging,
+            )
+        }
         val opened = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             QuietHostClient(ctx, catalog).openSession(targetApp.pkg)
         }
@@ -324,20 +524,72 @@ class OperatorTool(
         })
     }
 
-    private fun resolveTargetApp(task: String, preferredChannel: String? = null): bhupendra.morphy.device.AppEntry? {
+    private sealed interface TargetAppResolution {
+        data class Resolved(val entry: bhupendra.morphy.device.AppEntry, val profile: String?) : TargetAppResolution
+        data class Ambiguous(val candidates: List<String>) : TargetAppResolution
+        data class Missing(val reason: String) : TargetAppResolution
+    }
+
+    private fun resolveTargetAppResult(
+        task: String,
+        preferredChannel: String? = null,
+        preferredAccount: String? = null,
+        preferredProfile: String? = null,
+    ): TargetAppResolution {
         val apps = catalog?.apps?.value.orEmpty()
-        if (apps.isEmpty()) return null
+        if (apps.isEmpty()) {
+            return TargetAppResolution.Missing("Could not identify which app to open on the virtual display.")
+        }
+        val selector = (preferredProfile ?: preferredAccount)?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
         if (!preferredChannel.isNullOrBlank()) {
-            return apps.singleOrNull {
-                it.label.equals(preferredChannel, ignoreCase = true) || it.pkg == preferredChannel
+            var matches = apps.filter {
+                it.matchName.equals(preferredChannel, ignoreCase = true) ||
+                    it.label.equals(preferredChannel, ignoreCase = true) ||
+                    it.pkg == preferredChannel
             }
+            if (matches.isEmpty() && preferredChannel.equals("SMS", ignoreCase = true)) {
+                matches = apps.filter {
+                    it.matchName.equals("Messages", ignoreCase = true) ||
+                        it.matchName.contains("Messages", ignoreCase = true) ||
+                        it.pkg == "com.google.android.apps.messaging"
+                }
+            }
+            if (matches.isEmpty()) {
+                return TargetAppResolution.Missing("Could not find $preferredChannel installed on this device.")
+            }
+            val hadMultiple = matches.size > 1
+            if (hadMultiple && selector != null) {
+                val filtered = when {
+                    selector in setOf("work", "office", "business") ->
+                        matches.filter { catalog?.isWork(it) == true || it.label.contains("work", ignoreCase = true) || it.pkg.contains("w4b") }
+                    selector in setOf("personal", "home", "primary") ->
+                        matches.filter { catalog?.isWork(it) != true && !it.pkg.contains("w4b") }
+                    else -> matches.filter { it.label.contains(selector, ignoreCase = true) }
+                }
+                if (filtered.isNotEmpty()) matches = filtered
+            }
+            if (matches.size > 1) {
+                val labels = matches.map {
+                    if (catalog?.isWork(it) == true) "${it.label} (work)" else "${it.label} (personal)"
+                }.distinct()
+                return TargetAppResolution.Ambiguous(labels)
+            }
+            val chosen = matches.single()
+            val profile = when {
+                catalog?.isWork(chosen) == true -> "work"
+                hadMultiple -> "personal"
+                else -> null
+            }
+            return TargetAppResolution.Resolved(chosen, profile)
         }
         val lower = task.lowercase()
-        return apps
+        val chosen = apps
             .sortedByDescending { it.label.length }
             .firstOrNull { app ->
                 app.label.length >= 2 && lower.contains(app.label.lowercase())
-            }
+            } ?: return TargetAppResolution.Missing("Could not identify which app to open on the virtual display.")
+        val profile = if (catalog?.isWork(chosen) == true) "work" else null
+        return TargetAppResolution.Resolved(chosen, profile)
     }
 
     /** Physical accessibility backend. Only called after an explicit visible choice. */

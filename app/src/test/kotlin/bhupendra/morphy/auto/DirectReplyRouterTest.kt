@@ -1,9 +1,22 @@
 package bhupendra.morphy.auto
 
+import bhupendra.morphy.core.agent.Agent
+import bhupendra.morphy.core.agent.Autonomy
+import bhupendra.morphy.core.agent.Gatekeeper
+import bhupendra.morphy.core.agent.ToolRegistry
+import bhupendra.morphy.core.intents.DirectBlockReason
+import bhupendra.morphy.core.intents.DirectReplyResolution
 import bhupendra.morphy.core.intents.DirectSendDispatch
 import bhupendra.morphy.core.intents.MessageStatuses
 import bhupendra.morphy.core.intents.ReplyChatTarget
+import bhupendra.morphy.core.llm.LlmEvent
+import bhupendra.morphy.core.llm.LlmProvider
+import bhupendra.morphy.core.llm.LlmRequest
+import bhupendra.morphy.core.llm.ToolCall
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -140,5 +153,52 @@ class DirectReplyRouterTest {
         router.remember(one, "Alex", "WhatsApp", null)
         assertTrue(router.replyable().isEmpty())
         assertEquals(MessageStatuses.BLOCKED, router.replyTo("Alex", "hello", "WhatsApp").messageStatus)
+    }
+
+    @Test fun `preflight detects unready action and multi-profile ambiguity before prompting or dispatching`() = runBlocking {
+        var dispatches = 0
+        val router = DirectReplyRouter<FakeAction>(
+            dispatch = { _, _, _ -> dispatches++; DirectSendDispatch.Submitted },
+            isActionReady = { it.id != "unready" },
+        )
+        router.remember("com.whatsapp/0/chat/Jalaj", "Jalaj", "WhatsApp", FakeAction("unready"), profile = "personal")
+        val tool = ReplyInChatTool(routerRef = { router }, dispatcher = Dispatchers.Unconfined, marker = Unit)
+
+        // Preflight catches unready action before Agent prompts sendApprover
+        val preflight = tool.preflight(buildJsonObject {
+            put("to", "Jalaj")
+            put("channel", "WhatsApp")
+            put("text", "How are you doing?")
+        })
+        assertTrue(!preflight.available)
+        assertTrue(preflight.unavailableForTurn)
+
+        var prompts = 0
+        val agent = Agent(
+            tools = ToolRegistry(listOf(tool)),
+            systemPrompt = { "sys" },
+            autonomy = { Autonomy.Careful },
+            sendApprover = Gatekeeper { _, a -> prompts++; a },
+        )
+        val p = object : LlmProvider {
+            override val id = "s"
+            private val q = ArrayDeque(listOf(
+                LlmEvent.Completed("", listOf(ToolCall("1", "reply_in_chat", """{"to":"Jalaj","channel":"WhatsApp","text":"How are you doing?"}"""))),
+                LlmEvent.Completed("", listOf(ToolCall("2", "reply_in_chat", """{"to":"Jalaj","channel":"WhatsApp","text":"How are you doing?"}"""))),
+                LlmEvent.Completed("Notification reply is unavailable.", emptyList()),
+            ))
+            override fun stream(request: LlmRequest): Flow<LlmEvent> = flow { emit(q.removeFirst()) }
+        }
+        agent.run(p, "In WhatsApp, reply to Jalaj and ask him how he is doing").toList()
+        assertEquals(0, prompts)
+        assertEquals(0, dispatches)
+
+        // Multi-profile ambiguity blocks without profile, and resolves when profile/account is given
+        router.remember("com.whatsapp/0/chat/Jalaj", "Jalaj", "WhatsApp", FakeAction("ready-personal"), profile = "personal")
+        router.remember("com.whatsapp/10/chat/Jalaj", "Jalaj", "WhatsApp", FakeAction("ready-work"), profile = "work")
+        val amb = router.preflight("Jalaj", "How are you doing?", channel = "WhatsApp")
+        assertTrue(amb is DirectReplyResolution.Blocked && amb.code == DirectBlockReason.AmbiguousThread)
+        val workOnly = router.preflight("Jalaj", "How are you doing?", channel = "WhatsApp", account = "work")
+        assertTrue(workOnly is DirectReplyResolution.Resolved && workOnly.target.profile == "work")
     }
 }

@@ -106,8 +106,9 @@ class AutoReplyEngine(
         }
         val reply = findReplyAction(n)
         val open = n.contentIntent
+        val profile = if (sbn.user != android.os.Process.myUserHandle()) "work" else null
         (context.applicationContext as bhupendra.morphy.MorphyApp).graph.later.releaseThread(msg.threadKey)   // new message in a shelved chat: live again
-        forYou.remember(msg.threadKey, msg.conversation, msg.appLabel, reply, open)   // keeps instant replies fresh
+        forYou.remember(msg.threadKey, msg.conversation, msg.appLabel, reply, open, profile)   // keeps instant replies fresh
         // Curate what people need from you — every chat, rules or not.
         // AI switched off: Morphy stays a plain launcher — no judging chats, no auto-replies (both need a model).
         if (!settings.state.value.aiOn) return
@@ -116,7 +117,7 @@ class AutoReplyEngine(
         if (bhupendra.morphy.device.ActiveFocus.isOpen(context, msg.pkg, msg.conversation)) {
             forYou.seen(msg.threadKey); trace("${msg.conversation}: open on screen — skipped"); return
         }
-        if (limiter.seen("foryou:" + msg.threadKey, msg.identity)) forYou.onMessage(msg, reply, open)
+        if (limiter.seen("foryou:" + msg.threadKey, msg.identity)) forYou.onMessage(msg, reply, open, profile)
 
         val rules = store.rules.value
         if (rules.none { it.enabled }) return

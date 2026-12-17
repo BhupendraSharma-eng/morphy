@@ -30,6 +30,7 @@ data class MessagingGoal(
     val account: String? = null,
     val explicitDraft: String? = null,
     val clauses: List<DraftClause> = emptyList(),
+    val profile: String? = null,
 ) {
     companion object {
         private data class ChannelAlias(val canonical: String, val pattern: Regex)
@@ -69,7 +70,7 @@ data class MessagingGoal(
             RegexOption.IGNORE_CASE,
         )
         private val VERB_RECIPIENT_PLAIN = Regex(
-            """^\s*(?:please\s+)?(?:text|message|whatsapp|dm|ping|reply\s+to|write\s+to)\s+([A-Za-z][\p{L}0-9._-]*)(?:\s+(?:on|in|via|using)\s+[A-Za-z][A-Za-z0-9 ._-]{1,24})?(?:\s+(.*))?$""",
+            """^\s*(?:please\s+)?(?:text|message|whatsapp|dm|ping|reply\s+to|write\s+to)\s+([A-Za-z][\p{L}0-9._-]*(?:\s+(?!on\b|in\b|via\b|using\b|and\b|asking\b|telling\b|saying\b)[A-Za-z][\p{L}0-9._-]*(?=\s+(?:and|asking|telling|saying|on|in|via|using)\b))?)(?:\s+(?:on|in|via|using)\s+[A-Za-z][A-Za-z0-9 ._-]{1,24})?(?:\s+(.*))?$""",
             RegexOption.IGNORE_CASE,
         )
         private val SEND_WHAT_TO_RECIPIENT = Regex(
@@ -123,6 +124,7 @@ data class MessagingGoal(
             recipientArg: String? = null,
             draftArg: String? = null,
             accountArg: String? = null,
+            profileArg: String? = null,
         ): MessagingGoal? {
             val norm = normalizeText(task)
             if (norm.isBlank()) return null
@@ -131,14 +133,11 @@ data class MessagingGoal(
             val explicitRecipient = recipientArg?.trim()?.takeIf { it.isNotEmpty() }
             val explicitDraft = draftArg?.trim()?.takeIf { it.isNotEmpty() }?.let(::stripQuotes)
             val explicitAccount = accountArg?.trim()?.takeIf { it.isNotEmpty() }
+            val explicitProfile = profileArg?.trim()?.takeIf { it.isNotEmpty() }
 
-            if (explicitRecipient != null || explicitDraft != null) {
-                val ch = explicitChannel ?: detectChannel(norm)
-                val clauses = buildClauses(explicitDraft ?: norm, explicitDraft != null)
-                return MessagingGoal(norm, ch, explicitRecipient, explicitAccount, explicitDraft, clauses)
-            }
-
-            if (NON_SEND_INTENT.containsMatchIn(norm) || MONEY_OR_GENERIC_SEND.containsMatchIn(norm)) {
+            if (explicitRecipient == null && explicitDraft == null &&
+                (NON_SEND_INTENT.containsMatchIn(norm) || MONEY_OR_GENERIC_SEND.containsMatchIn(norm))
+            ) {
                 return null
             }
 
@@ -157,7 +156,8 @@ data class MessagingGoal(
                     recipient = cleanRecipient(colon.groupValues[1])
                     bodyPart = colon.groupValues[2].trim()
                 } else {
-                    val parsed = parseRecipientAndBody("send $rest")
+                    val prefixed = if (rest.startsWith("to ", ignoreCase = true)) "reply $rest" else "send $rest"
+                    val parsed = parseRecipientAndBody(prefixed)
                     recipient = parsed.first
                     bodyPart = parsed.second
                 }
@@ -167,20 +167,28 @@ data class MessagingGoal(
                 bodyPart = parsed.second
             }
 
-            if (!requested && recipient == null) return null
-            if (recipient != null && recipient.lowercase() in STOP_RECIPIENTS && !requested) return null
+            val resolvedRecipient = explicitRecipient ?: recipient
+            if (explicitRecipient == null && explicitDraft == null) {
+                if (!requested && resolvedRecipient == null) return null
+                if (resolvedRecipient != null && resolvedRecipient.lowercase() in STOP_RECIPIENTS && !requested) return null
+            }
 
             val cleanedBody = bodyPart?.let(::stripChannelPhrase)?.trim()?.takeIf { it.isNotEmpty() }
-            val literal = cleanedBody?.takeIf { isSingleLiteral(norm, it) }?.let(::stripQuotes)
-            val clauses = if (cleanedBody != null) buildClauses(cleanedBody, literal != null) else emptyList()
+            val literal = explicitDraft ?: cleanedBody?.takeIf { isSingleLiteral(norm, it) }?.let(::stripQuotes)
+            val clauses = when {
+                explicitDraft != null -> buildClauses(explicitDraft, isExplicitLiteral = true)
+                cleanedBody != null -> buildClauses(cleanedBody, literal != null)
+                else -> emptyList()
+            }
 
             return MessagingGoal(
                 rawTask = norm,
                 channel = channel,
-                recipient = recipient,
+                recipient = resolvedRecipient,
                 account = explicitAccount,
                 explicitDraft = literal,
                 clauses = clauses,
+                profile = explicitProfile,
             )
         }
 
@@ -243,7 +251,7 @@ data class MessagingGoal(
             return !CLAUSE_SPLIT.containsMatchIn(body) && !LEADING_SPEECH_ACT.matches(body)
         }
 
-        internal fun buildClauses(body: String, isExplicitLiteral: Boolean): List<DraftClause> {
+        fun buildClauses(body: String, isExplicitLiteral: Boolean): List<DraftClause> {
             val stripped = stripQuotes(body).trim().trimEnd('.')
             if (stripped.isBlank()) return emptyList()
             val parts = if (isExplicitLiteral && !CLAUSE_SPLIT.containsMatchIn(stripped)) {
@@ -486,6 +494,11 @@ internal fun channelMatchesApp(expectedChannel: String, screenApp: String): Bool
         "email", "gmail" -> app.contains("mail") || app.contains("gmail")
         else -> false
     }
+}
+
+internal fun recipientMatchesOnScreen(expectedRecipient: String, snapshot: ScreenSnapshot): Boolean {
+    val elements = ScreenElement.parseTree(snapshot.tree)
+    return recipientConfirmedOnScreen(expectedRecipient, elements, snapshot.tree)
 }
 
 private fun recipientConfirmedOnScreen(

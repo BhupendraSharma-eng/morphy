@@ -67,9 +67,30 @@ data class ToolOutcome(
     val messageStatus: String? = null,
 )
 
+/** Side-effect-free preflight result checked before prompting the user for send approval. */
+data class RoutePreflightResult(
+    val available: Boolean,
+    val reason: String? = null,
+    val routeKey: String? = null,
+    val resolvedRecipient: String? = null,
+    val resolvedChannel: String? = null,
+    val resolvedAccount: String? = null,
+    val resolvedProfile: String? = null,
+    val resolvedNumber: String? = null,
+    val resolvedThreadKey: String? = null,
+    val clarificationNeeded: Boolean = false,
+    val unavailableForTurn: Boolean = !available,
+    val surface: Surface? = null,
+)
+
 interface Tool {
     val spec: ToolSpec
     suspend fun run(args: JsonObject): ToolOutcome
+}
+
+/** Optional capability for tools that can verify route availability and exact target before user prompting. */
+interface PreflightableTool : Tool {
+    suspend fun preflight(args: JsonObject): RoutePreflightResult
 }
 
 class ToolRegistry(tools: List<Tool> = emptyList()) {

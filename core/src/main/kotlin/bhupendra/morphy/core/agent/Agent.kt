@@ -56,17 +56,25 @@ class Agent(
     private val quiet: () -> Boolean = { false },
     /** Called when a repeat attempt matches an already-recorded submission; return true only after reconciliation. */
     private val reconcileAttempt: (suspend (MessageAttemptRecord) -> Boolean)? = null,
+    /** Clock source for conversation-identity recency checks. */
+    private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     private val history = mutableListOf<Msg>()
     private val lock = Mutex()
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private var pendingGoal: StructuredMessageGoal? = null
     private var pendingAwaitingApproval: Boolean = false
+    private var pendingApprovedIntent: ApprovedSendIntent? = null
+    private val verifiedIdentities = mutableListOf<VerifiedConversationIdentity>()
+    private var turnCounter: Int = 0
 
     suspend fun reset() = lock.withLock {
         history.clear()
         pendingGoal = null
         pendingAwaitingApproval = false
+        pendingApprovedIntent = null
+        verifiedIdentities.clear()
+        turnCounter = 0
         onHistory(emptyList())
     }
 
@@ -78,7 +86,10 @@ class Agent(
 
     /** Adds an exchange that happened outside [run] (a Gemini Live voice turn), so typed follow-ups have its context. */
     suspend fun remember(user: String, assistant: String) = lock.withLock {
-        if (user.isNotBlank()) history += Msg.User(user)
+        if (user.isNotBlank()) {
+            turnCounter++
+            history += Msg.User(user)
+        }
         if (assistant.isNotBlank()) history += Msg.Assistant(assistant, emptyList())
         trim()
         onHistory(history.toList())
@@ -89,15 +100,30 @@ class Agent(
         history.clear()
         pendingGoal = null
         pendingAwaitingApproval = false
+        pendingApprovedIntent = null
+        verifiedIdentities.clear()
+        turnCounter = 0
         // Only resume from a user-turn boundary so tool call/result pairs stay valid.
         val start = messages.indexOfFirst { it is Msg.User }
         if (start >= 0) history += messages.drop(start).takeLast(maxHistory)
         onHistory(history.toList())   // persist right away: the restored thread is now the live one
     }
 
+    private fun recordVerifiedIdentity(identity: VerifiedConversationIdentity) {
+        verifiedIdentities.removeAll {
+            it.resolvedRecipient.equals(identity.resolvedRecipient, ignoreCase = true) &&
+                it.channel.equals(identity.channel, ignoreCase = true) &&
+                (it.account?.lowercase().orEmpty() == identity.account?.lowercase().orEmpty()) &&
+                (it.profile?.lowercase().orEmpty() == identity.profile?.lowercase().orEmpty())
+        }
+        verifiedIdentities += identity
+        while (verifiedIdentities.size > 10) verifiedIdentities.removeAt(0)
+    }
+
     fun run(provider: LlmProvider, userText: String): Flow<AgentEvent> = flow {
         lock.withLock {
             val checkpoint = history.size
+            val currentTurn = ++turnCounter
             val ctx = turnContext()
             val utterance = MessageGoal.extractUtterance(userText)
             val parsedGoal = MessageGoal.parse(utterance)
@@ -114,12 +140,14 @@ class Agent(
                     FollowUpMerge.Cancelled -> {
                         pendingGoal = null
                         pendingAwaitingApproval = false
+                        pendingApprovedIntent = null
                         cancelledFollowUp = true
                         null
                     }
                     FollowUpMerge.Unrelated -> {
                         pendingGoal = null
                         pendingAwaitingApproval = false
+                        pendingApprovedIntent = null
                         parsedGoal.takeIf { it.isMessaging }
                     }
                 }
@@ -132,10 +160,15 @@ class Agent(
                     attemptStore = attemptStore,
                     quiet = quiet(),
                     reconcileAttempt = reconcileAttempt,
+                    verifiedIdentities = verifiedIdentities.toList(),
+                    currentTurnIndex = currentTurn,
+                    nowMs = clock(),
                 )
             }
 
-            history += Msg.User(if (ctx.isNullOrBlank()) userText else "$userText\n\n<context>\n$ctx\n</context>")
+            val contextNote = tracker?.contextNote()
+            val fullCtx = listOfNotNull(ctx?.takeIf { it.isNotBlank() }, contextNote).joinToString("\n").takeIf { it.isNotBlank() }
+            history += Msg.User(if (fullCtx == null) userText else "$userText\n\n<context>\n$fullCtx\n</context>")
             compactOldToolResults()   // previous turns' bulky results aren't re-sent in full
             // One system prompt per turn: every round of this turn shares an identical prefix (cache hits).
             val system = systemPrompt()
@@ -235,6 +268,7 @@ class Agent(
                 }
                 clean = true
                 if (tracker != null) {
+                    tracker.verifiedIdentity(currentTurn, clock())?.let(::recordVerifiedIdentity)
                     when {
                         tracker.status == MessageDeliveryStatus.PendingApproval -> {
                             pendingGoal = tracker.goal
@@ -244,10 +278,12 @@ class Agent(
                             (tracker.goal.channelAmbiguous || tracker.status == MessageDeliveryStatus.None || tracker.status == MessageDeliveryStatus.Blocked) -> {
                             pendingGoal = tracker.goal
                             pendingAwaitingApproval = false
+                            pendingApprovedIntent = null
                         }
                         else -> {
                             pendingGoal = null
                             pendingAwaitingApproval = false
+                            pendingApprovedIntent = null
                         }
                     }
                 }
@@ -277,13 +313,36 @@ class Agent(
         val name = tool.spec.name
         val sendAction = tracker.isSendAction(name)
         val needsApproval = tracker.requiresSendApproval(name, autonomy(), tainted, tool.spec)
-        var args = if (name == "reply_in_chat" && tracker.goal.channel != null) {
-            JsonObject(initialArgs + ("channel" to kotlinx.serialization.json.JsonPrimitive(tracker.goal.channel)))
-        } else initialArgs
+        var args = enrichToolArgs(name, initialArgs, tracker.goal)
+
+        if (sendAction) {
+            val priorRefusal = tracker.ensurePriorAttemptReconciled(name)
+            if (priorRefusal != null) return priorRefusal
+        }
+
+        if ((sendAction || name == "compose_message") && tool is PreflightableTool) {
+            val preflight = tool.preflight(args)
+            if (!preflight.available) {
+                tracker.onPreflightBlocked(name, args, preflight)
+                preflight.surface?.let { emitEvent(AgentEvent.ShowSurface(tracker.boundSurface(it))) }
+                return preflight.reason ?: "Route $name is unavailable."
+            }
+            tracker.applyPreflightResolution(preflight)
+            args = enrichToolArgs(name, args, tracker.goal)
+        }
+
+        val candidate = if (sendAction) tracker.extractSendCandidate(name, args) else null
 
         if (needsApproval) {
-            if (sendAction && preApprovedFromTurn && !quiet()) {
-                // Explicit user confirmation in the follow-up turn satisfies send approval.
+            if (sendAction && candidate != null && tracker.canReuseApproval(candidate)) {
+                // Reuse the turn's exact send approval after a proven zero-effect failure.
+                if (tracker.approvedByUserEdit) {
+                    args = applyApprovedDraft(name, args, args, tracker.approvedIntent!!.draft, candidate)
+                }
+            } else if (sendAction && candidate != null && preApprovedFromTurn && !quiet() &&
+                (pendingApprovedIntent == null || pendingApprovedIntent!!.matches(candidate))
+            ) {
+                tracker.recordApproval(candidate, edited = false)
             } else {
                 val approver = if (sendAction) (sendApprover ?: gatekeeper) else gatekeeper
                 val cannotPromptQuietly = sendAction && (quiet() || approver == null)
@@ -291,10 +350,12 @@ class Agent(
                     val msg = "Pending approval required before sending to ${tracker.goal.recipient ?: "the recipient"}" +
                         (tracker.goal.channel?.let { " via $it" } ?: "") + ". Nothing has been sent."
                     tracker.markPendingApproval(msg)
+                    pendingApprovedIntent = candidate
                     return msg
                 }
                 if (approver != null) {
-                    val approved = approver.approve(tool.spec, args)
+                    val approvalArgs = if (sendAction && candidate != null) enrichApprovalArgs(name, args, candidate) else args
+                    val approved = approver.approve(tool.spec, approvalArgs)
                     if (approved == null) {
                         val msg = if (sendAction || MessageGoal.isDraftOnlyTool(name)) {
                             "The user declined this action. Nothing was sent. Don't retry it unless they ask."
@@ -304,12 +365,21 @@ class Agent(
                         if (sendAction || MessageGoal.isDraftOnlyTool(name)) tracker.markDenied(msg)
                         return msg
                     }
-                    args = approved
-                    val editedText = (args["text"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
-                    if (sendAction && "text" in args && editedText.isNullOrBlank()) {
-                        val msg = "Draft message text is empty after approval edit. Nothing was sent."
-                        tracker.markDenied(msg)
-                        return msg
+                    if (sendAction && candidate != null) {
+                        val editedText = extractApprovedText(approved, approvalArgs)
+                        if (editedText != null && editedText.isBlank()) {
+                            val msg = "Draft message text is empty after approval edit. Nothing was sent."
+                            tracker.markDenied(msg)
+                            return msg
+                        }
+                        val finalDraft = editedText?.trim() ?: candidate.draft
+                        val wasEdited = editedText != null &&
+                            bhupendra.morphy.core.operator.MessagingGoal.normalizeText(finalDraft) !=
+                            bhupendra.morphy.core.operator.MessagingGoal.normalizeText(candidate.draft)
+                        args = applyApprovedDraft(name, args, approved, finalDraft, candidate)
+                        tracker.recordApproval(candidate.copy(draft = finalDraft), edited = wasEdited)
+                    } else {
+                        args = approved
                     }
                 }
             }
@@ -318,17 +388,24 @@ class Agent(
         if (sendAction) {
             val gateRefusal = tracker.checkAndClaimSubmission(name)
             if (gateRefusal != null) return gateRefusal
+            tracker.onBeforeDispatch()
         }
 
         emitEvent(AgentEvent.ToolRunning(name, tool.spec.label))
         return try {
             val out = if (sendAction) {
-                kotlinx.coroutines.withContext(SendGoalContext(tracker.goal.goalKey)) { tool.run(args) }
+                var ctx: kotlin.coroutines.CoroutineContext = SendGoalContext(tracker.goal.goalKey)
+                tracker.approvedIntent?.let { ctx += ApprovedSendContext(it) }
+                kotlinx.coroutines.withContext(ctx) { tool.run(args) }
             } else tool.run(args)
             if (tool.spec.untrustedOutput) onTainted()
             tracker.onToolOutcome(name, args, out)
             out.surface?.let { emitEvent(AgentEvent.ShowSurface(tracker.boundSurface(it))) }
-            out.result
+            if (sendAction && tracker.status == MessageDeliveryStatus.Blocked && tracker.approvedByUserEdit && tracker.approvedIntent != null) {
+                "${out.result}\nUser-approved draft to preserve: \"${tracker.approvedIntent!!.draft}\""
+            } else {
+                out.result
+            }
         } catch (e: CancellationException) {
             if (sendAction) tracker.onSendException(name, e)
             throw e
@@ -340,6 +417,88 @@ class Agent(
                 "Error: ${e.message ?: e::class.simpleName}"
             }
         }
+    }
+
+    private fun enrichToolArgs(name: String, initialArgs: JsonObject, goal: StructuredMessageGoal): JsonObject {
+        val extras = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(initialArgs)
+        if (name == "reply_in_chat" && goal.channel != null && "channel" !in extras && "app" !in extras) {
+            extras["channel"] = kotlinx.serialization.json.JsonPrimitive(goal.channel)
+        }
+        if (name in setOf("reply_in_chat", "send_sms", "operate_phone")) {
+            if (goal.account != null && "account" !in extras) {
+                extras["account"] = kotlinx.serialization.json.JsonPrimitive(goal.account)
+            }
+            if (goal.profile != null && "profile" !in extras) {
+                extras["profile"] = kotlinx.serialization.json.JsonPrimitive(goal.profile)
+            }
+        }
+        return JsonObject(extras)
+    }
+
+    private fun enrichApprovalArgs(name: String, args: JsonObject, candidate: ApprovedSendIntent): JsonObject {
+        if (name != "operate_phone") return args
+        val map = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(args)
+        if ("channel" !in map && !candidate.channel.isNullOrBlank()) {
+            map["channel"] = kotlinx.serialization.json.JsonPrimitive(candidate.channel)
+        }
+        if ("recipient" !in map && !candidate.recipient.isNullOrBlank()) {
+            map["recipient"] = kotlinx.serialization.json.JsonPrimitive(candidate.recipient)
+        }
+        if ("account" !in map && !candidate.account.isNullOrBlank()) {
+            map["account"] = kotlinx.serialization.json.JsonPrimitive(candidate.account)
+        }
+        if ("profile" !in map && !candidate.profile.isNullOrBlank()) {
+            map["profile"] = kotlinx.serialization.json.JsonPrimitive(candidate.profile)
+        }
+        if ("message" !in map && "text" !in map && candidate.draft.isNotBlank()) {
+            map["message"] = kotlinx.serialization.json.JsonPrimitive(candidate.draft)
+        }
+        return JsonObject(map)
+    }
+
+    private fun extractApprovedText(approved: JsonObject, approvalArgs: JsonObject): String? {
+        val keys = listOf("text", "message", "body", "reply")
+        for (k in keys) {
+            val newVal = (approved[k] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+            val oldVal = (approvalArgs[k] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+            if (newVal != null && newVal != oldVal) return newVal
+        }
+        return keys.firstNotNullOfOrNull { k ->
+            (approved[k] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+        }
+    }
+
+    private fun applyApprovedDraft(
+        name: String,
+        baseArgs: JsonObject,
+        approved: JsonObject,
+        finalDraft: String,
+        candidate: ApprovedSendIntent,
+    ): JsonObject {
+        val merged = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(baseArgs)
+        for ((k, v) in approved) {
+            if (k in baseArgs || k in setOf("text", "message", "body", "reply", "channel", "recipient", "account", "profile")) {
+                merged[k] = v
+            }
+        }
+        if (name == "operate_phone") {
+            merged["message"] = kotlinx.serialization.json.JsonPrimitive(finalDraft)
+            if (!candidate.channel.isNullOrBlank()) merged["channel"] = kotlinx.serialization.json.JsonPrimitive(candidate.channel)
+            if (!candidate.recipient.isNullOrBlank()) merged["recipient"] = kotlinx.serialization.json.JsonPrimitive(candidate.recipient)
+            val updatedTask = buildString {
+                candidate.channel?.takeIf { it.isNotBlank() }?.let { append("In $it, ") }
+                append("send ")
+                append(candidate.recipient ?: "the recipient")
+                candidate.account?.takeIf { it.isNotBlank() }?.let { append(" (using $it account)") }
+                append(": ")
+                append(finalDraft)
+            }
+            merged["task"] = kotlinx.serialization.json.JsonPrimitive(updatedTask)
+        } else {
+            val textKey = listOf("text", "body", "message", "reply").firstOrNull { it in merged } ?: "text"
+            merged[textKey] = kotlinx.serialization.json.JsonPrimitive(finalDraft)
+        }
+        return JsonObject(merged)
     }
 
     /** Keep recent context, cutting only at user-turn boundaries so tool call/result pairs stay intact. */

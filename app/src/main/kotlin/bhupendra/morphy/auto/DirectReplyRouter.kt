@@ -18,6 +18,7 @@ class DirectReplyRouter<A>(
     private val onSubmitted: (ReplyChatTarget, String) -> Unit = { _, _ -> },
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val maxChats: Int = 40,
+    private val isActionReady: (A) -> Boolean = { true },
 ) {
     private val actions = ConcurrentHashMap<String, A>()
     private val targets = ConcurrentHashMap<String, ReplyChatTarget>()
@@ -31,7 +32,13 @@ class DirectReplyRouter<A>(
         targets.keys.filterNot { it in live }.forEach(::forget)
     }
 
-    @Synchronized fun remember(threadKey: String, conversation: String, app: String, action: A?) {
+    @Synchronized fun remember(
+        threadKey: String,
+        conversation: String,
+        app: String,
+        action: A?,
+        profile: String? = null,
+    ) {
         if (action == null) return forget(threadKey)
         actions[threadKey] = action
         targets[threadKey] = ReplyChatTarget(
@@ -40,6 +47,7 @@ class DirectReplyRouter<A>(
             app = app,
             packageName = threadKey.substringBefore('/', ""),
             seenAt = clock(),
+            profile = profile,
         )
         if (targets.size > maxChats) {
             targets.entries.minByOrNull { it.value.seenAt }?.let { oldest ->
@@ -53,22 +61,50 @@ class DirectReplyRouter<A>(
 
     /** Chats that can be answered from an active notification, most recent first. */
     fun replyable(): List<Pair<String, String>> =
-        targets.values.sortedByDescending { it.seenAt }.map { it.threadKey to "${it.conversation} (${it.app})" }
+        targets.values.sortedByDescending { it.seenAt }.map { target ->
+            val profileLabel = target.profile?.let { " · $it" }.orEmpty()
+            target.threadKey to "${target.conversation} (${target.app}$profileLabel)"
+        }
 
-    @Synchronized fun replyTo(
+    @Synchronized fun preflight(
         to: String?,
         text: String?,
         channel: String? = null,
         threadKey: String? = null,
-    ): DirectMessageResult {
+        account: String? = null,
+        profile: String? = null,
+    ): DirectReplyResolution {
         val resolution = resolveDirectReplyTarget(
             to = to,
             channel = channel,
             threadKey = threadKey,
             text = text,
             targets = targets.values.toList(),
+            account = account,
+            profile = profile,
         )
-        val target = when (resolution) {
+        if (resolution !is DirectReplyResolution.Resolved) return resolution
+        val target = resolution.target
+        val action = actions[target.threadKey]
+        if (action == null || !isActionReady(action)) {
+            return DirectReplyResolution.Blocked(
+                "Reply not sent to ${target.conversation} (${target.app}): that chat has no reply action.",
+                bhupendra.morphy.core.intents.DirectBlockReason.ActionUnavailable,
+                listOf(target),
+            )
+        }
+        return resolution
+    }
+
+    @Synchronized fun replyTo(
+        to: String?,
+        text: String?,
+        channel: String? = null,
+        threadKey: String? = null,
+        account: String? = null,
+        profile: String? = null,
+    ): DirectMessageResult {
+        val target = when (val resolution = preflight(to, text, channel, threadKey, account, profile)) {
             is DirectReplyResolution.Blocked -> return DirectMessageResult(resolution.reason, MessageStatuses.BLOCKED)
             is DirectReplyResolution.Resolved -> resolution.target
         }
