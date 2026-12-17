@@ -201,3 +201,11 @@ Paths below are relative to the two sibling project roots. The client repository
 | [Launcher3 experiment](../../Scout/Source/android_packages_apps_Launcher3/quickstep/src/com/android/launcher3/morphy/) | Paused Trebuchet integration |
 
 The pre-update client SHA-256 begins 1eff2049 and the host begins b768a50e. These identify pilot artifacts, not the platform source revision. Record each candidate separately so later observations stay attributable.
+
+## 11. Installed M1 candidate · 105c7dd
+
+Scout accepted the optimized client update. The installed SHA-256 was 0827514e94c30f2162b6483651cf237d0a6341bd4dc2a37e9fc21434f1435f53. The host still matched b768a50e. Home remained Morphy and both accessibility services were bound. The local run passed 231 core and 47 application tests.
+
+The core agent keeps structured attempt records in memory per session. The app ledger separately persists attempt markers in no-backup storage. For tracked sends, SendGoalContext carries the original goal fingerprint through clarification and tool dispatch. This matters when the second turn is just “WhatsApp”. The marker stores no receipt and a later identical request can require manual reconciliation. The full file-backed core journal is tested separately and is not the active Android store.
+
+**Still open** · verify a controlled recipient, actual outgoing text, an interrupted submission, account selection and safe restart on hardware. The parser is rule-based and cannot guarantee coverage for every language or phrasing. No real message was sent during the build and installation checks. M2 hands-free diagnosis remains separate.
