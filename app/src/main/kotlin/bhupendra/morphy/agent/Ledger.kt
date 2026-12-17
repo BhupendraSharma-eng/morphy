@@ -30,6 +30,7 @@ data class LedgerEntry(
  * Read-only tools aren't logged; anything that changes the world is.
  */
 class Ledger(context: Context) {
+    private val attempts = MessageAttempts(File(context.noBackupFilesDir, "message-attempts"))
     private val file = File(context.filesDir, "ledger.json")
     private val _entries = MutableStateFlow(load())
     /** Newest first. */
@@ -48,7 +49,14 @@ class Ledger(context: Context) {
             override val spec = tool.spec
             override suspend fun run(args: JsonObject): ToolOutcome {
                 val origin = currentCoroutineContext()[OriginElement]?.origin ?: Origin.User
-                val out = tool.run(args)
+                val turn = currentCoroutineContext()[MessageTurn]
+                val direct = spec.name == "send_sms" || spec.name == "reply_in_chat"
+                val out = if (turn != null && (direct || (turn.messaging && spec.name == "operate_phone"))) {
+                    attempts.run(turn,
+                        refused = ToolOutcome("No new send attempted. Check the previous attempt before repeating.", messageStatus = "unknown"),
+                        blocked = { it.messageStatus == "blocked" },
+                    ) { tool.run(args) }
+                } else tool.run(args)
                 record(origin, tool.spec.label, args.toString(), out.result)
                 return out
             }

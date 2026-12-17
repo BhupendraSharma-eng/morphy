@@ -554,7 +554,14 @@ class AgentRuntime(
             "Answer completely, but phrased like a person talking: flowing sentences, no lists, headings, markdown or URLs. " +
             "Never mention reading aloud, voice or 'readout' — just talk.]"
         // Everything this turn writes goes to *its* session — on screen now, maybe in the background later.
-        s.turn = scope.launch(Dispatchers.Main.immediate + OriginElement(Origin.User) + SessionElement(s)) {
+        val messageTurn = MessageTurn(text) {
+            prompt(Surface(
+                title = "Send again?",
+                blocks = listOf(Block.Text("I already tried this request. Check the conversation first. Sending again could create a duplicate.")),
+                form = FormSpec(submitLabel = "Send again", cancelLabel = "Cancel"),
+            )) != null
+        }
+        s.turn = scope.launch(Dispatchers.Main.immediate + OriginElement(Origin.User) + SessionElement(s) + messageTurn) {
             var streamingKey: String? = null
             val buffer = StringBuilder()
             val heard = StringBuilder()        // spoken turns: the reply text, kept off screen
