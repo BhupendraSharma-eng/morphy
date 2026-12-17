@@ -137,6 +137,8 @@ class AppGraph(val app: Application) {
                 scope.launch(Dispatchers.IO) { runCatching { historyFile.writeText(text) } }
             }
         }, gatekeeper = { spec, args -> runtime.approve(spec, args) },
+            autonomy = { settings.state.value.autonomy },
+            sendApprover = { spec, args -> runtime.approve(spec, args, sending = true) },
             reasoningEffort = { settings.state.value.mainEffort })
         return a
     }

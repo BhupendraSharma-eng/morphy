@@ -42,7 +42,10 @@ internal class MessageAttempts(private val directory: File) {
             if (!fresh && !turn.confirmRepeat()) return refused
             val result = dispatch()
             // A refusal before any action leaves no new attempt to reconcile.
-            if (fresh && blocked(result)) withContext(NonCancellable + Dispatchers.IO) { marker.delete() }
+            if (fresh && blocked(result)) {
+                withContext(NonCancellable + Dispatchers.IO) { marker.delete() }
+                turn.claimed.set(false)
+            }
             return result
         } finally {
             synchronized(active) { active.remove(key) }

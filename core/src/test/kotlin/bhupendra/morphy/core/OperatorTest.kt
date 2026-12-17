@@ -7,6 +7,7 @@ import bhupendra.morphy.core.llm.Msg
 import bhupendra.morphy.core.llm.ToolCall
 import bhupendra.morphy.core.operator.ChangeKind
 import bhupendra.morphy.core.operator.FakeScreen
+import bhupendra.morphy.core.operator.MessageStatus
 import bhupendra.morphy.core.operator.OperatorLoop
 import bhupendra.morphy.core.operator.OperatorUi
 import bhupendra.morphy.core.operator.Screen
@@ -24,16 +25,45 @@ import org.junit.Test
 class OperatorTest {
 
     /** A tiny fake chat app. */
-    private class FakePhone : Screen {
-        var app = "Launcher"
+    private class FakePhone(
+        var app: String = "Launcher",
+        var contact: String = "Maa",
+        var draft: String? = null,
+    ) : Screen {
         val done = mutableListOf<String>()
-        private val targets = mapOf(1 to Target(1, "Maa"), 2 to Target(2, "Message", false), 3 to Target(3, "Send"),
-            4 to Target(4, "PIN", isPassword = true), 5 to Target(5, "Pay ₹639"))
-        override suspend fun observe() = ScreenSnapshot(app, "[1] Row \"Maa\"\n[2] Field \"Message\"\n[3] Button \"Send\"\n[4] Field \"PIN\" {password}")
+        val sentMessages = mutableListOf<String>()
+        private val targets get() = mapOf(
+            1 to Target(1, contact),
+            2 to Target(2, draft ?: "Message", false),
+            3 to Target(3, "Send"),
+            4 to Target(4, "PIN", isPassword = true),
+            5 to Target(5, "Pay ₹639"),
+        )
+        override suspend fun observe(): ScreenSnapshot {
+            val sb = StringBuilder()
+            sb.append("[1] Row \"").append(contact).append("\"\n")
+            sentMessages.forEachIndexed { idx, msg ->
+                sb.append("[").append(10 + idx).append("] Text \"").append(msg).append("\"\n")
+            }
+            val fieldText = draft ?: "Message"
+            val hint = if (draft != null) " (hint: Message)" else ""
+            sb.append("[2] Field \"").append(fieldText).append("\"").append(hint).append(" {edit}\n")
+            sb.append("[3] Button \"Send\"\n")
+            sb.append("[4] Field \"PIN\" {password}")
+            return ScreenSnapshot(app, sb.toString())
+        }
         override fun target(id: Int) = targets[id]
         override suspend fun act(action: UiAction): String {
             done += action.toString()
-            if (action is UiAction.OpenApp) app = action.name
+            when (action) {
+                is UiAction.OpenApp -> app = action.name
+                is UiAction.Type -> if (action.id == 2) draft = action.text
+                is UiAction.Tap -> if (action.id == 3 && !draft.isNullOrBlank()) {
+                    sentMessages += draft!!
+                    draft = null
+                }
+                else -> Unit
+            }
             return "ok"
         }
     }
@@ -93,9 +123,9 @@ class OperatorTest {
     }
 
     @Test fun `autonomous mode sends without asking but still stops for money`() = runTest {
-        val phone = FakePhone(); val ui = Ui(allow = true)
+        val phone = FakePhone(app = "WhatsApp", draft = "Hi"); val ui = Ui(allow = true)
         val p = Script("tap" to """{"id":3}""", "tap" to """{"id":5}""", "done" to """{"summary":"ok"}""")
-        OperatorLoop(p, phone, ui, settleMs = 0, autonomy = bhupendra.morphy.core.agent.Autonomy.Autonomous).run("send then pay")
+        OperatorLoop(p, phone, ui, settleMs = 0, autonomy = bhupendra.morphy.core.agent.Autonomy.Autonomous).run("In WhatsApp, send Maa: Hi")
         assertEquals(listOf("Tap “Pay ₹639”?"), ui.asked)      // Send went straight through; Pay did not
         assertTrue(phone.done.containsAll(listOf("Tap(id=3)", "Tap(id=5)")))
     }
@@ -130,7 +160,10 @@ class OperatorTest {
     }
 
     @Test fun `the operator decides where to leave the user`() = runTest {
-        val sent = OperatorLoop(Script("tap" to """{"id":3}""", "done" to """{"summary":"Sent","end_on":"home"}"""), FakePhone(), Ui(true), settleMs = 0).run("text maa")
+        val sent = OperatorLoop(
+            Script("type" to """{"id":2,"text":"On my way"}""", "tap" to """{"id":3}""", "done" to """{"summary":"Sent","end_on":"home"}"""),
+            FakePhone(app = "WhatsApp"), Ui(true), settleMs = 0,
+        ).run("text maa on my way")
         assertTrue(sent.returnHome)
         val playing = OperatorLoop(Script("done" to """{"summary":"Playing","end_on":"app"}"""), FakePhone(), Ui(true), settleMs = 0).run("play lofi")
         assertFalse(playing.returnHome)
@@ -146,9 +179,12 @@ class OperatorTest {
     }
 
     @Test fun `tapping send is recorded as evidence the job is done`() = runTest {
-        val r = OperatorLoop(Script("tap" to """{"id":3}""", "done" to """{"summary":"sent","end_on":"app"}"""),
-            FakePhone(), Ui(true)).run("text maa hi")
+        val r = OperatorLoop(
+            Script("open_app" to """{"app":"WhatsApp"}""", "type" to """{"id":2,"text":"hi"}""", "tap" to """{"id":3}""", "done" to """{"summary":"sent","end_on":"app"}"""),
+            FakePhone(), Ui(true),
+        ).run("text maa hi")
         assertTrue(r.sentSomething)
+        assertEquals(MessageStatus.Sent, r.messageStatus)
     }
 
     @Test fun `revisiting the same screen is flagged as going in circles`() = runTest {
@@ -218,15 +254,18 @@ class OperatorTest {
         val result = OperatorLoop(p, FakePhone(), Ui(true)).run("send hi to Jalaj and ask how he's doing")
         assertFalse(result.success)
         assertFalse(result.sentSomething)
+        assertEquals(MessageStatus.Blocked, result.messageStatus)
     }
 
     @Test fun `failed send must not count or be retried`() = runTest {
-        val phone = object : Screen by FakePhone() {
+        val base = FakePhone(app = "WhatsApp", draft = "hello")
+        val phone = object : Screen by base {
             override suspend fun act(action: UiAction) = "failed (status=13)"
         }
         val p = Script("tap" to """{"id":3}""", "done" to """{"summary":"Sent"}""")
         val result = OperatorLoop(p, phone, Ui(true)).run("In WhatsApp, send Maa: hello")
         assertFalse(result.success)
         assertFalse(result.sentSomething)
+        assertEquals(MessageStatus.Unknown, result.messageStatus)
     }
 }

@@ -257,9 +257,9 @@ class AgentRuntime(
      * Gatekeeper: after untrusted content entered a turn, state-changing tools need a yes from you.
      * Message-like text is shown in an editable field — what you approve is what gets sent.
      */
-    suspend fun approve(spec: ToolSpec, args: JsonObject): JsonObject? {
+    suspend fun approve(spec: ToolSpec, args: JsonObject, sending: Boolean = false): JsonObject? {
         // The autonomy dial decides what needs a yes; at Autonomous only the operator's money floor remains.
-        if (!settings.state.value.autonomy.gatesAfterUntrusted(spec)) return args
+        if (!sending && !settings.state.value.autonomy.gatesAfterUntrusted(spec)) return args
         val textKey = listOf("text", "body", "message", "reply").firstOrNull { (args[it] as? JsonPrimitive)?.isString == true }
         val details = args.filterKeys { it != textKey }.mapNotNull { (k, v) ->
             val value = (v as? JsonPrimitive)?.contentOrNull ?: v.toString()
@@ -268,7 +268,7 @@ class AgentRuntime(
         val surface = Surface(
             title = "Okay to go ahead? ${spec.label}", icon = "🛡️", tone = Tone.Tertiary,
             blocks = buildList {
-                add(Block.Text("This came up after I read content from the web or your notifications, so I'm checking with you first."))
+                add(Block.Text(if (sending) "Review the recipient, app and complete message before proceeding." else "This came up after I read content from the web or your notifications, so I'm checking with you first."))
                 if (details.isNotEmpty()) add(Block.ListBlock(details))
                 if (textKey != null) add(Block.Input(id = "text", kind = InputKind.LongText, label = "Message",
                     initial = (args[textKey] as JsonPrimitive).content))

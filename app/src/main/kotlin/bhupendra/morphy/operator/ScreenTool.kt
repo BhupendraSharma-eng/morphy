@@ -53,6 +53,15 @@ class ScreenTool(private val autonomy: () -> Autonomy) : Tool, ConfirmsFirst {
         val svc = OperatorService.instance
             ?: return ToolOutcome("I can't touch the screen: Operator access (accessibility) is off. Ask the user to turn it on in Settings → Accessibility → Morphy.")
         val action = parse(args) ?: return ToolOutcome("Error: unknown or incomplete action.")
+        val target = when (action) {
+            is UiAction.Tap -> svc.target(action.id)
+            is UiAction.LongPress -> svc.target(action.id)
+            else -> null
+        }
+        if (bhupendra.morphy.core.operator.isSendActionTarget(target) ||
+            action is UiAction.Type && action.enter) {
+            return ToolOutcome("Hands-free cannot submit messages. Review and send on screen.")
+        }
         if (action is UiAction.Type) {
             val t = svc.target(action.id) ?: return ToolOutcome("No element [${action.id}] on this screen — look_at_screen again.")
             if (t.isPassword) return ToolOutcome("Refused: I never type into password, PIN or OTP fields. Ask the user to do it.")

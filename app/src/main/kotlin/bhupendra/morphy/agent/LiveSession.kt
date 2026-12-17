@@ -66,6 +66,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -653,6 +654,12 @@ class LiveSession(private val graph: AppGraph) {
 
     /** Runs a tool for real: result text for the model, its card (if any) on screen. */
     private suspend fun execute(tool: bhupendra.morphy.core.agent.Tool, args: JsonObject): String {
+        if (tool.spec.name == "operate_phone") {
+            val task = (args["task"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            if (bhupendra.morphy.core.agent.MessageGoal.requested(task) ||
+                bhupendra.morphy.core.operator.MessagingGoal.parse(task) != null ||
+                args.containsKey("message")) return HandsFreeActionPolicy.SENSITIVE_REFUSED
+        }
         val out = withContext(Dispatchers.Main) { tool.run(args) }
         if (tool.spec.untrustedOutput) tainted = true
         out.surface?.let { s -> withContext(Dispatchers.Main) { post(CanvasItem.Card(s)) } }

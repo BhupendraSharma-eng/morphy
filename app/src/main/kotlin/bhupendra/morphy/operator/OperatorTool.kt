@@ -4,8 +4,11 @@ import bhupendra.morphy.core.agent.Risk
 import bhupendra.morphy.core.agent.Tool
 import bhupendra.morphy.core.agent.ToolOutcome
 import bhupendra.morphy.core.agent.ToolSpec
+import bhupendra.morphy.core.agent.UserPrompter
 import bhupendra.morphy.core.agent.schema
 import bhupendra.morphy.core.operator.Attention
+import bhupendra.morphy.core.operator.MessageStatus
+import bhupendra.morphy.core.operator.MessagingGoal
 import bhupendra.morphy.core.operator.OperatorLoop
 import bhupendra.morphy.core.operator.OperatorResult
 import bhupendra.morphy.core.operator.ReasonCode
@@ -60,6 +63,7 @@ class OperatorTool(
     private val context: android.content.Context? = null,
     private val catalog: bhupendra.morphy.device.AppCatalog? = null,
     private val notifierProvider: () -> bhupendra.morphy.agent.TaskNotifier? = { null },
+    private val prompter: UserPrompter? = null,
 ) : Tool {
 
     override val spec = ToolSpec(
@@ -73,6 +77,9 @@ class OperatorTool(
             "or unavailable quiet route is never continued on the physical screen. Give ONE complete instruction.",
         parameters = schema(listOf("task")) {
             string("task", "Complete instruction, e.g. 'In WhatsApp, send Maa: Reached home'")
+            string("channel", "Messaging app/channel if known (e.g. WhatsApp, Telegram). Never infer SMS.")
+            string("recipient", "Exact recipient name when sending a message")
+            string("message", "Complete message draft preserving every clause of the request")
             string("why_not_simpler", "One line: which faster routes you considered (direct tools, app actions, deep links) " +
                 "and why they can't do this")
             string("attention", "quiet or visible. Omit unless the user explicitly chose that mode.", listOf("quiet", "visible"))
@@ -86,6 +93,13 @@ class OperatorTool(
         val task = (args["task"] as? JsonPrimitive)?.contentOrNull ?: return ToolOutcome("Error: task required")
         val why = (args["why_not_simpler"] as? JsonPrimitive)?.contentOrNull
         val attention = parseAttention((args["attention"] as? JsonPrimitive)?.contentOrNull)
+        val initialGoal = MessagingGoal.parse(
+            task = task,
+            channelArg = (args["channel"] as? JsonPrimitive)?.contentOrNull,
+            recipientArg = (args["recipient"] as? JsonPrimitive)?.contentOrNull,
+            draftArg = (args["message"] as? JsonPrimitive)?.contentOrNull,
+        )
+        val isMessaging = initialGoal != null || bhupendra.morphy.core.agent.MessageGoal.requested(task)
         // Tool arguments are model-controlled. Only a tap in Morphy's own UI can confirm.
         if (attention == Attention.Visible &&
             kotlin.coroutines.coroutineContext[VisibleChoice]?.request !== args) {
@@ -93,42 +107,89 @@ class OperatorTool(
                 RouteDecision.Rejected(ReasonCode.CONSENT_REQUIRED,
                     "Morphy needs your permission to operate the visible screen.",
                     "Choose Open with me to start, or Cancel to keep using your phone."),
-                task, why,
+                task, why, isMessaging,
             )
         }
+        var effectiveGoal = initialGoal
+        var effectiveTask = task
+        if (isMessaging && initialGoal != null) {
+            if (initialGoal.recipient.isNullOrBlank()) {
+                return ToolOutcome(
+                    "Recipient is missing. Ask who should receive this message before operating the app.",
+                    messageStatus = MessageStatus.Blocked.wire,
+                )
+            }
+            if (initialGoal.explicitDraft.isNullOrBlank() && initialGoal.clauses.isEmpty()) {
+                return ToolOutcome(
+                    "Message content is missing. Ask what the user wants to say before opening the chat.",
+                    messageStatus = MessageStatus.Blocked.wire,
+                )
+            }
+            if (initialGoal.channel == null) {
+                val installedLabels = catalog?.apps?.value?.map { it.label }.orEmpty()
+                when (val resolved = resolveMessagingChannel(initialGoal, installedLabels, resolvePrompter())) {
+                    is ChannelResolution.Resolved -> {
+                        effectiveGoal = initialGoal.copy(channel = resolved.channel)
+                        effectiveTask = "In ${resolved.channel}: $task"
+                    }
+                    is ChannelResolution.NeedsClarification -> return ToolOutcome(
+                        resolved.message,
+                        messageStatus = MessageStatus.Blocked.wire,
+                    )
+                    is ChannelResolution.Cancelled -> return ToolOutcome(
+                        resolved.message,
+                        messageStatus = MessageStatus.Blocked.wire,
+                    )
+                }
+            }
+        }
         // Don't consume the one-time shortcut offer when the user already chose the visible backend.
-        val offerStructured = !bhupendra.morphy.core.agent.MessageGoal.requested(task) &&
+        val offerStructured = !isMessaging &&
             attention != Attention.Visible && why.isNullOrBlank() &&
             !bhupendra.morphy.device.ToolTiers.recentlyLooked() &&
-            bhupendra.morphy.device.ToolTiers.shouldBounce(task)
-        val facts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { routeFacts(task) }
+            bhupendra.morphy.device.ToolTiers.shouldBounce(effectiveTask)
+        val facts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { routeFacts(effectiveTask) }
         val decision = selectRoute(
             facts.copy(explicitAttention = attention, structuredDeclined = !offerStructured),
         )
         return when (decision.backendNeed()) {
             bhupendra.morphy.core.operator.ScreenBackendNeed.None -> when (decision) {
-                is RouteDecision.Structured -> structuredOutcome(decision)
-                is RouteDecision.Rejected -> rejectedOutcome(decision, task, why)
+                is RouteDecision.Structured -> structuredOutcome(decision, isMessaging)
+                is RouteDecision.Rejected -> rejectedOutcome(decision, effectiveTask, why, isMessaging)
                 else -> rejectedOutcome(
                     afterQuietFailure(ReasonCode.UNSUPPORTED, "This route does not use the screen."),
-                    task, why,
+                    effectiveTask, why, isMessaging,
                 )
             }
-            bhupendra.morphy.core.operator.ScreenBackendNeed.QuietHost -> runQuiet(task, why)
-            bhupendra.morphy.core.operator.ScreenBackendNeed.VisibleAccessibility -> runVisible(task, why, args)
+            bhupendra.morphy.core.operator.ScreenBackendNeed.QuietHost ->
+                runQuiet(effectiveTask, why, effectiveGoal, isMessaging)
+            bhupendra.morphy.core.operator.ScreenBackendNeed.VisibleAccessibility ->
+                runVisible(effectiveTask, why, args, effectiveGoal, isMessaging)
         }
     }
 
-    private fun structuredOutcome(decision: RouteDecision.Structured): ToolOutcome {
+    private fun resolvePrompter(): UserPrompter? = prompter ?: run {
+        val app = (context as? bhupendra.morphy.MorphyApp)
+            ?: (context?.applicationContext as? bhupendra.morphy.MorphyApp)
+        app?.graph?.runtime?.let { rt -> UserPrompter { surface -> rt.prompt(surface) } }
+    }
+
+    private fun structuredOutcome(decision: RouteDecision.Structured, messaging: Boolean): ToolOutcome {
         val lines = (listOf(decision.chosen) + decision.alternatives).joinToString("\n") { "- id=${it.id} · ${it.label}" }
         return ToolOutcome(
             "Not started — these shortcuts may open an app on your screen:\n$lines\n" +
                 "If one does the job, call run_app_action with its id. Visible help starts only with attention=visible " +
                 "after the user chooses Open with me. A quiet failure is not continued on the physical screen.",
+            messageStatus = if (messaging) MessageStatus.Blocked.wire else null,
         )
     }
 
-    private fun rejectedOutcome(decision: RouteDecision.Rejected, task: String, why: String?): ToolOutcome {
+    private fun rejectedOutcome(
+        decision: RouteDecision.Rejected,
+        task: String,
+        why: String?,
+        messaging: Boolean = false,
+    ): ToolOutcome {
         val openWithMe = ButtonSpec("Open with me", visibleCards.issue(Action.RunTool("operate_phone", visibleArgs(task, why))), ButtonStyle.Filled)
         val buttons = if (decision.code == ReasonCode.BUSY) listOf(ButtonSpec("Cancel", Action.Dismiss, ButtonStyle.Tonal))
             else listOf(openWithMe, ButtonSpec("Cancel", Action.Dismiss, ButtonStyle.Tonal))
@@ -140,6 +201,7 @@ class OperatorTool(
                 Block.Text(decision.nextAction),
                 Block.Buttons(buttons),
             )),
+            messageStatus = if (messaging) MessageStatus.Blocked.wire else null,
         )
     }
 
@@ -153,19 +215,24 @@ class OperatorTool(
      * Isolated virtual-display backend via `MorphyHost`. Never touches display 0 and never
      * falls back to [OperatorService] on failure.
      */
-    private suspend fun runQuiet(task: String, why: String?): ToolOutcome {
+    private suspend fun runQuiet(
+        task: String,
+        why: String?,
+        goal: MessagingGoal?,
+        messaging: Boolean,
+    ): ToolOutcome {
         val ctx = context ?: return rejectedOutcome(
             afterQuietFailure(ReasonCode.HOST_UNAVAILABLE, "No quiet session context is available."),
-            task, why,
+            task, why, messaging,
         )
         val s = settings.state.value
         val provider = s.provider() ?: return rejectedOutcome(
             afterQuietFailure(ReasonCode.UNSUPPORTED, "No AI brain connected."),
-            task, why,
+            task, why, messaging,
         )
-        val targetApp = resolveTargetApp(task) ?: return rejectedOutcome(
+        val targetApp = resolveTargetApp(task, goal?.channel) ?: return rejectedOutcome(
             afterQuietFailure(ReasonCode.UNSUPPORTED, "Could not identify which app to open on the virtual display."),
-            task, why,
+            task, why, messaging,
         )
         val opened = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             QuietHostClient(ctx, catalog).openSession(targetApp.pkg)
@@ -173,7 +240,7 @@ class OperatorTool(
         val session = when (opened) {
             is QuietHostOpenResult.Failed -> return rejectedOutcome(
                 afterQuietFailure(opened.code, opened.explanation),
-                task, why,
+                task, why, messaging,
             )
             is QuietHostOpenResult.Opened -> opened.session
         }
@@ -184,14 +251,14 @@ class OperatorTool(
             (why?.let { "\n    why operator: $it" } ?: ""))
         notifier?.showQuietTask(session.sessionId, "Running in ${targetApp.label}…", startedWallMs)
 
-        val quietUi = object : bhupendra.morphy.core.operator.OperatorUi {
-            override suspend fun status(text: String) {
-                notifier?.showQuietTask(session.sessionId, text.take(80), startedWallMs)
-            }
-            override suspend fun confirm(question: String): Boolean = false
-            override suspend fun choose(question: String, options: List<String>): String? = null
-        }
+        val quietUi = QuietApprovalUi(
+            appLabel = targetApp.label,
+            goal = goal,
+            prompter = resolvePrompter(),
+            onStatus = { statusText -> notifier?.showQuietTask(session.sessionId, statusText, startedWallMs) },
+        )
 
+        var sendAttempted = false
         var stopReceiver: android.content.BroadcastReceiver? = null
         val result: OperatorResult? = try {
             coroutineScope {
@@ -203,7 +270,8 @@ class OperatorTool(
                         autonomy = s.autonomy,
                         deepEffort = s.mainEffort?.takeIf { it != "low" },
                         trace = OperatorTrace.sink(ctx),
-                    ).run(task)
+                        onSendAttempt = { sendAttempted = true },
+                    ).run(task, goal)
                 }
                 val receiver = object : android.content.BroadcastReceiver() {
                     override fun onReceive(c: android.content.Context?, intent: android.content.Intent?) {
@@ -234,10 +302,20 @@ class OperatorTool(
         }
 
         if (session.secureBlocked) {
+            if (sendAttempted) {
+                return ToolOutcome(
+                    "A protected (FLAG_SECURE) window appeared on the virtual display after a Send attempt. " +
+                        "Your screen was not disturbed; check the conversation before retrying.",
+                    messageStatus = MessageStatus.Unknown.wire,
+                )
+            }
             return rejectedOutcome(
                 afterQuietFailure(ReasonCode.DENIED, "A protected (FLAG_SECURE) window was detected on the virtual display."),
-                task, why,
+                task, why, messaging,
             )
+        }
+        if (messaging) {
+            return messagingToolOutcome(result, sendAttempted, isQuiet = true)
         }
         return ToolOutcome(when {
             result == null -> "Quiet virtual-display task was stopped. Your screen was not disturbed."
@@ -246,9 +324,14 @@ class OperatorTool(
         })
     }
 
-    private fun resolveTargetApp(task: String): bhupendra.morphy.device.AppEntry? {
+    private fun resolveTargetApp(task: String, preferredChannel: String? = null): bhupendra.morphy.device.AppEntry? {
         val apps = catalog?.apps?.value.orEmpty()
         if (apps.isEmpty()) return null
+        if (!preferredChannel.isNullOrBlank()) {
+            return apps.singleOrNull {
+                it.label.equals(preferredChannel, ignoreCase = true) || it.pkg == preferredChannel
+            }
+        }
         val lower = task.lowercase()
         return apps
             .sortedByDescending { it.label.length }
@@ -258,7 +341,13 @@ class OperatorTool(
     }
 
     /** Physical accessibility backend. Only called after an explicit visible choice. */
-    private suspend fun runVisible(task: String, why: String?, args: JsonObject): ToolOutcome {
+    private suspend fun runVisible(
+        task: String,
+        why: String?,
+        args: JsonObject,
+        goal: MessagingGoal?,
+        messaging: Boolean,
+    ): ToolOutcome {
         val service = OperatorService.instance ?: return ToolOutcome(
             "Operator mode isn't enabled. A card asking the user to turn it on is shown.",
             Surface(title = "Let me use your apps", icon = "🦾", tone = Tone.Primary, blocks = listOf(
@@ -266,15 +355,20 @@ class OperatorTool(
                     "step by step, shown on screen, asking before anything irreversible."),
                 Block.Buttons(listOf(ButtonSpec("Open settings", Action.RequestPermission(ENABLE), ButtonStyle.Filled))),
             )),
+            messageStatus = if (messaging) MessageStatus.Blocked.wire else null,
         )
         val s = settings.state.value
-        val provider = s.provider() ?: return ToolOutcome("No AI brain connected.")
+        val provider = s.provider() ?: return ToolOutcome(
+            "No AI brain connected.",
+            messageStatus = if (messaging) MessageStatus.Blocked.wire else null,
+        )
         // If invoked from the floating assistant, get it out of the way so the app underneath can be operated.
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { bhupendra.morphy.assist.AssistBridge.hidePanel?.invoke() }
         val overlay = service.overlay
         overlay.show(task.take(48))
         OperatorTrace.sink(service)("=== task (${s.autonomy}, ${s.model}): $task" + (why?.let { "\n    why operator: $it" } ?: ""))
 
+        var sendAttempted = false
         val result: OperatorResult? = coroutineScope {
             val run = async {
                 OperatorLoop(
@@ -284,7 +378,8 @@ class OperatorTool(
                     autonomy = s.autonomy,
                     deepEffort = s.mainEffort?.takeIf { it != "low" },   // escalations think at least as hard as you chose
                     trace = OperatorTrace.sink(service),
-                ).run(task)
+                    onSendAttempt = { sendAttempted = true },
+                ).run(task, goal)
             }
             overlay.onStop = { run.cancel() }
             try {
@@ -316,6 +411,7 @@ class OperatorTool(
         } else null
         val goHome = when {
             result == null -> false                      // stopped by the user: leave them where they are
+            messaging && result.messageStatus != MessageStatus.Sent -> false
             asked == "home" -> true
             asked == "app" -> false
             !result.success -> result.returnHome         // failures usually need the user right here
@@ -336,6 +432,9 @@ class OperatorTool(
             })
         }
         val where = if (goHome) " The user is back on the home screen." else " The user was left in the app on that screen."
+        if (messaging) {
+            return messagingToolOutcome(result, sendAttempted, isQuiet = false, where = where)
+        }
         return ToolOutcome(when {
             result == null -> "The user stopped the task from the overlay."
             result.success -> "Done in ${result.steps} steps: ${result.summary}.$where"
