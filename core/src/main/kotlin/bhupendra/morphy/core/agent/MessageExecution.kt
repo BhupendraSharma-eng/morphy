@@ -95,13 +95,8 @@ data class ApprovedSendIntent(
 
         val expectedRecipient = this.recipient?.let(::normalizeTextToken)
         val actualRecipient = recipient?.let(::normalizeTextToken)
-        if (expectedRecipient != null) {
-            val nameOk = actualRecipient != null && actualRecipient == expectedRecipient
-            val expectedDigits = this.resolvedNumber?.filter(Char::isDigit).orEmpty()
-            val actualDigits = (resolvedNumber ?: recipient)?.filter(Char::isDigit).orEmpty()
-            val numberOk = expectedDigits.length >= 3 && actualDigits == expectedDigits
-            if (!nameOk && !numberOk) return false
-        }
+        if (expectedRecipient.isNullOrBlank() || actualRecipient != expectedRecipient) return false
+        if (this.resolvedNumber?.filter(Char::isDigit) != resolvedNumber?.filter(Char::isDigit)) return false
 
         if (normalizeOptional(this.account) != normalizeOptional(account)) return false
         if (normalizeOptional(this.profile) != normalizeOptional(profile)) return false
@@ -647,7 +642,7 @@ internal class MessageGoalTracker(
             "operate_phone" -> args.str("message")
                 ?: args.str("text")
                 ?: parsedOp?.explicitDraft
-                ?: args.str("task").orEmpty()
+                ?: ""
             else -> args.str("text") ?: args.str("body") ?: args.str("message") ?: args.str("reply").orEmpty()
         }
         return ApprovedSendIntent(

@@ -858,6 +858,8 @@ class MessagingAgentTest {
 
         // 3. Identity binding checks exact recipient, number, channel, account, profile, and draft
         val base = ApprovedSendIntent("Jalaj", "+911111111111", "WhatsApp", account = "work", profile = "work", draft = "How are you doing?")
+        assertFalse(base.matches(base.copy(resolvedNumber = "+912222222222")))
+        assertFalse(base.matches(base.copy(resolvedNumber = null)))
         assertTrue(base.matches("jalaj", "+911111111111", "whatsapp", "Work", "work", "How are you doing?"))
         assertFalse(base.matches("Jalaj Verma", null, "WhatsApp", "work", "work", "How are you doing?"))
         assertFalse(base.matches("Jalaj", null, "Telegram", "work", "work", "How are you doing?"))
@@ -953,5 +955,22 @@ class MessagingAgentTest {
         assertEquals(1, prompts)
         assertEquals(0, sends)
         assertTrue(events.filterIsInstance<AgentEvent.Reply>().any { it.text.contains("Nothing was sent", ignoreCase = true) })
+    }
+
+    @Test fun instructionIsNeverTheApprovedDraft() = runTest {
+        val drafts = mutableListOf<String>()
+        val op = tool("operate_phone") { ToolOutcome("submitted", messageStatus = MessageStatus.SUBMITTED) }
+        val agent = Agent(ToolRegistry(listOf(op)), { "sys" }, autonomy = { Autonomy.Balanced },
+            sendApprover = Gatekeeper { _, args ->
+                drafts += (args["message"] as JsonPrimitive).content
+                args
+            })
+        val script = ScriptedStreamProvider(
+            LlmEvent.Completed("", listOf(ToolCall("1", "operate_phone", """{"task":"In WhatsApp, send hi to Jalaj and ask him how he's doing"}"""))),
+            LlmEvent.Completed("", listOf(ToolCall("2", "operate_phone", """{"task":"In WhatsApp, send Jalaj: Hi Jalaj, how are you doing?","message":"Hi Jalaj, how are you doing?"}"""))),
+            LlmEvent.Completed("Submitted", emptyList()),
+        )
+        agent.run(script, "In WhatsApp, send hi to Jalaj and ask him how he's doing").toList()
+        assertEquals(listOf("Hi Jalaj, how are you doing?"), drafts)
     }
 }

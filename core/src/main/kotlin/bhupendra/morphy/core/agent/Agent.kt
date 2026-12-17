@@ -334,6 +334,9 @@ class Agent(
         val candidate = if (sendAction) tracker.extractSendCandidate(name, args) else null
 
         if (needsApproval) {
+            if (candidate != null && candidate.draft.isBlank()) {
+                return "Nothing sent. Supply the exact outgoing draft in the message parameter before requesting approval. Do not use the task instruction as the draft."
+            }
             if (sendAction && candidate != null && tracker.canReuseApproval(candidate)) {
                 // Reuse the turn's exact send approval after a proven zero-effect failure.
                 if (tracker.approvedByUserEdit) {
