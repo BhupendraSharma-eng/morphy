@@ -15,6 +15,7 @@ internal class MessageTurn(text: String, val confirmRepeat: suspend () -> Boolea
     AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<MessageTurn>
     val messaging = MessageGoal.requested(text)
+    suspend fun trackedKey() = kotlin.coroutines.coroutineContext[bhupendra.morphy.core.agent.SendGoalContext]?.fingerprint
     val fingerprint = MessageDigest.getInstance("SHA-256")
         .digest(text.trim().lowercase().replace(Regex("\\s+"), " ").toByteArray())
         .joinToString("") { "%02x".format(it) }
@@ -30,7 +31,7 @@ internal class MessageAttempts(private val directory: File) {
     private val active = mutableSetOf<String>()
 
     suspend fun <T> run(turn: MessageTurn, refused: T, blocked: (T) -> Boolean, dispatch: suspend () -> T): T {
-        val key = turn.fingerprint
+        val key = turn.trackedKey() ?: turn.fingerprint
         if (!turn.claimed.compareAndSet(false, true)) return refused
         if (!synchronized(active) { active.add(key) }) return refused
         try {

@@ -563,3 +563,9 @@ object MessageGoal {
         return ValidationResult.Valid
     }
 }
+
+/** Set only by the agent after goal validation. Never accept an identity from tool arguments. */
+class SendGoalContext internal constructor(val fingerprint: String) :
+    kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<SendGoalContext>
+}

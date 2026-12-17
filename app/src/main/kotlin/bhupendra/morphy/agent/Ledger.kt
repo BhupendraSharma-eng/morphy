@@ -51,7 +51,7 @@ class Ledger(context: Context) {
                 val origin = currentCoroutineContext()[OriginElement]?.origin ?: Origin.User
                 val turn = currentCoroutineContext()[MessageTurn]
                 val direct = spec.name == "send_sms" || spec.name == "reply_in_chat"
-                val out = if (turn != null && (direct || (turn.messaging && spec.name == "operate_phone"))) {
+                val out = if (turn != null && (direct || ((turn.messaging || turn.trackedKey() != null) && spec.name == "operate_phone"))) {
                     attempts.run(turn,
                         refused = ToolOutcome("No new send attempted. Check the previous attempt before repeating.", messageStatus = "unknown"),
                         blocked = { it.messageStatus == "blocked" },

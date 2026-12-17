@@ -162,6 +162,10 @@ class MessagingAgentTest {
             "operate_phone",
             params = schema { string("task", "task") },
         ) {
+            assertEquals(
+                MessageGoal.parse("Send hi to Jalaj and ask him how he's doing.").goalKey,
+                kotlin.coroutines.coroutineContext[bhupendra.morphy.core.agent.SendGoalContext]?.fingerprint,
+            )
             sentCount++
             ToolOutcome("Observed outbound message in chat.", messageStatus = MessageStatus.SENT)
         }

@@ -322,7 +322,9 @@ class Agent(
 
         emitEvent(AgentEvent.ToolRunning(name, tool.spec.label))
         return try {
-            val out = tool.run(args)
+            val out = if (sendAction) {
+                kotlinx.coroutines.withContext(SendGoalContext(tracker.goal.goalKey)) { tool.run(args) }
+            } else tool.run(args)
             if (tool.spec.untrustedOutput) onTainted()
             tracker.onToolOutcome(name, args, out)
             out.surface?.let { emitEvent(AgentEvent.ShowSurface(tracker.boundSurface(it))) }
