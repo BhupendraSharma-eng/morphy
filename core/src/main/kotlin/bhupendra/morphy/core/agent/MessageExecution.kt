@@ -347,6 +347,9 @@ internal class MessageGoalTracker(
             return "Channel is ambiguous. Ask the user which channel to use before sending with reply_in_chat; never guess or infer SMS."
         }
         if (accountAmbiguous) return "Multiple accounts exist for ${goal.channel}. Ask the user which account to use first."
+        val requestedChannel = args.str("channel") ?: args.str("app")
+        val channelCheck = MessageGoal.validateChannel(goal, requestedChannel)
+        if (channelCheck is ValidationResult.Invalid) return channelCheck.reason
         val to = args.str("to")
         val replyables = parseReplyableChats(turnContextText)
         if (replyables.isNotEmpty() && !to.isNullOrBlank()) {
@@ -491,7 +494,7 @@ internal class MessageGoalTracker(
                 }
             }
             else -> if (isSendAction(toolName)) {
-                val resolved = resolveSendOutcomeStatus(args, outcome)
+                val resolved = resolveSendOutcomeStatus(outcome)
                 if (resolved == MessageDeliveryStatus.Blocked) {
                     attemptStore.update(MessageAttemptRecord(goal.goalKey, MessageDeliveryStatus.Blocked, toolName))
                     attemptStore.clearIfBlocked(goal.goalKey)
@@ -541,6 +544,11 @@ internal class MessageGoalTracker(
                 if (match != null) {
                     val foundName = match.groupValues[1].trim()
                     val foundNum = match.groupValues[2].trim()
+                    if (!goal.recipient.equals(foundName, ignoreCase = true)) {
+                        contactAmbiguous = true
+                        resolvedNumber = null
+                        return
+                    }
                     resolvedNumber = foundNum
                     contactAmbiguous = false
                     contactLookupFailed = false
@@ -592,7 +600,7 @@ internal class MessageGoalTracker(
         }
     }
 
-    private fun resolveSendOutcomeStatus(args: JsonObject, outcome: ToolOutcome): MessageDeliveryStatus {
+    private fun resolveSendOutcomeStatus(outcome: ToolOutcome): MessageDeliveryStatus {
         when (outcome.messageStatus?.trim()?.lowercase()) {
             MessageStatus.BLOCKED -> return MessageDeliveryStatus.Blocked
             MessageStatus.SUBMITTED -> return MessageDeliveryStatus.Submitted
@@ -600,52 +608,7 @@ internal class MessageGoalTracker(
             MessageStatus.DELIVERED -> return MessageDeliveryStatus.Delivered
             MessageStatus.UNKNOWN -> return MessageDeliveryStatus.Unknown
         }
-        val text = outcome.result
-        val blockedIndicators = listOf(
-            "not started",
-            "not enabled",
-            "permission is not granted",
-            "can't send sms yet",
-            "didn't take the text",
-            "no successful send action was observed",
-            "consent_required",
-            "host_unavailable",
-            "host_incompatible",
-            "unsupported",
-            "ambiguous_destination",
-            "denied",
-            "busy",
-            "the text is empty",
-            "that isn't a phone number",
-            "error:",
-            "no ai brain connected",
-            "not executed",
-        )
-        if (blockedIndicators.any { text.contains(it, ignoreCase = true) }) {
-            return MessageDeliveryStatus.Blocked
-        }
-        if (text.contains("submitted", ignoreCase = true) ||
-            text.contains("accepted a text", ignoreCase = true) ||
-            text.contains("send was tapped", ignoreCase = true) ||
-            text.contains("delivery is unverified", ignoreCase = true) ||
-            text.contains("delivery isn't confirmed", ignoreCase = true)
-        ) {
-            return MessageDeliveryStatus.Submitted
-        }
-        if (text.contains("delivered", ignoreCase = true) && !text.contains("not delivered", ignoreCase = true)) {
-            return MessageDeliveryStatus.Delivered
-        }
-        if (Regex("""\bsent\b""", RegexOption.IGNORE_CASE).containsMatchIn(text) &&
-            !Regex("""\b(?:not|nothing|wasn't|never|couldn't)\b.*\bsent\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
-        ) {
-            return MessageDeliveryStatus.Sent
-        }
-        if (args.str("attention").equals("quiet", ignoreCase = true) &&
-            text.contains("quiet virtual-display task did not finish", ignoreCase = true) &&
-            !text.contains("send", ignoreCase = true)
-        ) {
-            return MessageDeliveryStatus.Blocked
-        }
+        // Model summaries and untrusted app text cannot serve as receipts.
         return MessageDeliveryStatus.Unknown
     }
 

@@ -277,7 +277,9 @@ class Agent(
         val name = tool.spec.name
         val sendAction = tracker.isSendAction(name)
         val needsApproval = tracker.requiresSendApproval(name, autonomy(), tainted, tool.spec)
-        var args = initialArgs
+        var args = if (name == "reply_in_chat" && tracker.goal.channel != null) {
+            JsonObject(initialArgs + ("channel" to kotlinx.serialization.json.JsonPrimitive(tracker.goal.channel)))
+        } else initialArgs
 
         if (needsApproval) {
             if (sendAction && preApprovedFromTurn && !quiet()) {

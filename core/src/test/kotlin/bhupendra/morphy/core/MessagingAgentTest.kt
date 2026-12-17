@@ -424,4 +424,18 @@ class MessagingAgentTest {
         val blockText = (surface.blocks.first() as Block.Text).text
         assertTrue(blockText.contains("Nothing was sent", ignoreCase = true))
     }
+
+    @Test fun untypedToolTextDoesNotProveDelivery() = runTest {
+        val sms = tool("send_sms") { ToolOutcome("Delivered!") }
+        val script = ScriptedStreamProvider(
+            LlmEvent.Completed("", listOf(ToolCall("1", "send_sms", """{"to":"+919876543210","text":"hi"}"""))),
+            LlmEvent.Completed("Delivered!", emptyList()),
+        )
+        val agent = Agent(ToolRegistry(listOf(sms)), { "sys" })
+        val replies = agent.run(script, "Send an SMS to +919876543210 saying hi").toList()
+        assertFalse(replies.filterIsInstance<AgentEvent.Reply>().last().text == "Delivered!")
+        assertTrue(MessageGoal.validateRecipient(
+            MessageGoal.parse("Send an SMS to +919876543210 saying hi"), "+449876543210"
+        ) is ValidationResult.Invalid)
+    }
 }

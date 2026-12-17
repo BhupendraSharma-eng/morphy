@@ -458,16 +458,15 @@ object MessageGoal {
             return ValidationResult.Invalid("Recipient is missing. Resolve and specify '$expected' before acting.")
         }
         // Exact/normalized phone number match
-        val expectedDigits = expected.filter(Char::isDigit).takeLast(10)
-        val actualDigits = actual.filter(Char::isDigit).takeLast(10)
+        val expectedDigits = expected.filter(Char::isDigit)
+        val actualDigits = actual.filter(Char::isDigit)
         if (expectedDigits.length >= 3 && actualDigits == expectedDigits) return ValidationResult.Valid
         if (resolvedNumber != null) {
-            val resolvedDigits = resolvedNumber.filter(Char::isDigit).takeLast(10)
+            val resolvedDigits = resolvedNumber.filter(Char::isDigit)
             if (resolvedDigits.length >= 3 && actualDigits == resolvedDigits) return ValidationResult.Valid
         }
         // Contact name match
         if (actual.equals(expected, ignoreCase = true)) return ValidationResult.Valid
-        if (NameMatch.score(expected, actual) >= 0.75) return ValidationResult.Valid
         // If resolvedNumber is known, actual might be the resolved name or number
         return ValidationResult.Invalid("Recipient mismatch: expected '$expected'${resolvedNumber?.let { " ($it)" } ?: ""}, got '$actual'.")
     }
