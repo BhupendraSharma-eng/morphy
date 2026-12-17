@@ -120,12 +120,13 @@ fun SurfaceCard(
         } else outerAction(a)
     }
     val inputsEnabled = surface.form == null || waiting
+    val isGlance = surface.id == "glance"
     Column(
         modifier
             .fillMaxWidth()
             .background(colors.container, RoundedCornerShape(32.dp))
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(horizontal = if (isGlance) 16.dp else 20.dp, vertical = if (isGlance) 16.dp else 20.dp),
+        verticalArrangement = Arrangement.spacedBy(if (isGlance) 10.dp else 14.dp),
     ) {
         val hasHeader = surface.title != null || surface.icon != null
         if (hasHeader || onReadAloud != null) {
@@ -158,18 +159,48 @@ fun SurfaceCard(
                 is Block.Apps -> if (surface.id == "glance") {
                     val all by catalog.apps.collectAsState()
                     val apps = remember(g.apps, all) { g.apps.mapNotNull { catalog.resolve(it) }.distinctBy { it.key } }
+                    val iconSize = if (apps.size >= 5) 48.dp else 52.dp
                     Row(Modifier.fillMaxWidth()) {
                         apps.forEach { app ->
-                            AppTile(app, catalog, themedIcons, onClick = { onAction(Action.Launch(app.pkg)) },
-                                modifier = Modifier.weight(1f), iconSize = 52.dp)
+                            androidx.compose.runtime.key(app.key) {
+                                AppTile(app, catalog, themedIcons, onClick = { onAction(Action.Launch(app.pkg)) },
+                                    modifier = Modifier.weight(1f), iconSize = iconSize)
+                            }
                         }
-                        repeat((4 - apps.size).coerceAtLeast(0)) { Box(Modifier.weight(1f)) }
+                        if (apps.size < 4) repeat(4 - apps.size) { Box(Modifier.weight(1f)) }
                     }
                 } else BlockView(g, colors, catalog, themedIcons, onAction, rawAction = outerAction)
                 is Block.Input -> if (surface.form != null) InputView(g, form, colors, inputsEnabled)
                     else listOfNotNull(g.initial, g.placeholder, g.label).firstOrNull { it.isNotBlank() }?.let {
                         Text(richText(it), style = MaterialTheme.typography.bodyLarge, color = colors.content)
                     }
+                is Block.Chips -> if (surface.id == "glance") {
+                    if (g.options.isNotEmpty()) {
+                        val haptics = LocalHapticFeedback.current
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            g.options.chunked(2).forEach { row ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    row.forEach { o ->
+                                        Button(
+                                            onClick = { haptics.performHapticFeedback(HapticFeedbackType.ContextClick); onAction(o.action) },
+                                            modifier = Modifier.weight(1f),
+                                            shapes = ButtonDefaults.shapes(),
+                                            colors = ButtonDefaults.filledTonalButtonColors(),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        ) {
+                                            Text(
+                                                o.label,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                maxLines = 1,
+                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else BlockView(g, colors, catalog, themedIcons, onAction, rawAction = outerAction)
                 is Block -> androidx.compose.runtime.CompositionLocalProvider(LocalSweep provides sweep.value) {
                     BlockView(g, colors, catalog, themedIcons, onAction, rawAction = outerAction)
                 }
@@ -219,24 +250,37 @@ private fun GlanceMetrics(metrics: List<Block.Metric>, colors: ToneColors) {
         val available = maxWidth.value / LocalDensity.current.fontScale
         val columns = when {
             available < 194f -> 1
+            metrics.size == 4 && available >= 310f -> 4
             available < 302f || metrics.size == 4 -> 2
             else -> 3
         }
+        val compact = columns >= 4
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             metrics.chunked(columns).forEach { row ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)) {
                     row.forEach { metric ->
                         Column(
                             Modifier.weight(1f).semantics(mergeDescendants = true) {}
-                                .background(colors.tile, RoundedCornerShape(18.dp))
-                                .padding(horizontal = 6.dp, vertical = 9.dp),
+                                .background(colors.tile, RoundedCornerShape(16.dp))
+                                .padding(horizontal = if (compact) 4.dp else 6.dp, vertical = 8.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                metric.icon?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
-                                Text(metric.value, style = MaterialTheme.typography.titleMediumEmphasized, color = colors.content)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                metric.icon?.let { Text(it, style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium) }
+                                Text(
+                                    metric.value,
+                                    style = if (compact) MaterialTheme.typography.titleSmallEmphasized else MaterialTheme.typography.titleMediumEmphasized,
+                                    color = colors.content,
+                                    maxLines = 1,
+                                )
                             }
-                            Text(metric.label, style = MaterialTheme.typography.labelMedium, color = colors.content.copy(alpha = 0.8f))
+                            Text(
+                                metric.label,
+                                style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+                                color = colors.content.copy(alpha = 0.8f),
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }

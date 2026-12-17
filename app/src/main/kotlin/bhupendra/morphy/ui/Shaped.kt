@@ -73,6 +73,7 @@ fun AppTile(
     val haptics = LocalHapticFeedback.current
     val px = with(LocalDensity.current) { iconSize.roundToPx() }
     val icon by produceState(catalog.cachedIcon(app, themed), app.key, themed) {
+        value = catalog.cachedIcon(app, themed)
         if (value == null) value = withContext(Dispatchers.IO) { catalog.loadIcon(app, px, themed) }
     }
     val mask = remember(app.pkg, px) { catalog.shapeMask(app, px) }

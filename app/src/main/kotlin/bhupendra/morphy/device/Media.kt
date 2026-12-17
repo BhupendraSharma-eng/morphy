@@ -63,7 +63,36 @@ class MediaHub(private val context: Context) {
         }
     }
 
-    fun toggle(p: Player) = runCatching { if (p.playing) p.controller.transportControls.pause() else p.controller.transportControls.play() }
+    private var toggleGeneration = 0L
+
+    fun toggle(p: Player) = runCatching {
+        val generation = ++toggleGeneration
+        val wantPlay = !p.playing
+        if (wantPlay) p.controller.transportControls.play() else p.controller.transportControls.pause()
+        // Some Media3 sessions (e.g. Apple Music) ignore transportControls from a launcher while paused;
+        // if state hasn't flipped after a short beat, fall back to an explicit (non-toggling) media key event.
+        main.postDelayed({
+            if (generation != toggleGeneration) return@postDelayed
+            val players = _players.value
+            val current = players.firstOrNull { it.controller.sessionToken == p.controller.sessionToken }
+                ?: return@postDelayed
+            if (current.playing == wantPlay) return@postDelayed
+            // Binder may die after the session list was read. Never redirect a rejected
+            // command to another visible player.
+            runCatching {
+                val code = if (wantPlay) android.view.KeyEvent.KEYCODE_MEDIA_PLAY else android.view.KeyEvent.KEYCODE_MEDIA_PAUSE
+                val down = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, code)
+                val up = android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, code)
+                if (current.controller.dispatchMediaButtonEvent(down)) {
+                    current.controller.dispatchMediaButtonEvent(up)
+                } else if (players.size == 1 && msm.getActiveSessions(listener).singleOrNull()?.sessionToken == current.controller.sessionToken) {
+                    val am = context.getSystemService(android.media.AudioManager::class.java)
+                    am?.dispatchMediaKeyEvent(down)
+                    am?.dispatchMediaKeyEvent(up)
+                }
+            }
+        }, 200)
+    }
     fun next(p: Player) = runCatching { p.controller.transportControls.skipToNext() }
     fun previous(p: Player) = runCatching { p.controller.transportControls.skipToPrevious() }
     /** The player's own screen (what tapping its notification would open). */

@@ -106,8 +106,13 @@ class Glance(private val graph: AppGraph, private val context: Context) {
             ButtonSpec("Let me see notifications", Action.RequestPermission(DeviceTools.PERMISSION_NOTIFICATIONS), ButtonStyle.Tonal)
         ))
         // The apps you're likeliest to want now, last — the bottom of the card is nearest your thumb.
+        // Keep up to 5 on a single balanced row so 5 frequent apps never leave a 1-icon orphan row.
         val apps = if (Demo.active) emptyList() else graph.catalog.frequent(8)
-        apps.chunked(4).forEach { row -> blocks += Block.Apps(row.map { it.pkg }) }
+        if (apps.size <= 5) {
+            if (apps.isNotEmpty()) blocks += Block.Apps(apps.map { it.pkg })
+        } else {
+            apps.chunked(4).forEach { row -> blocks += Block.Apps(row.map { it.pkg }) }
+        }
         return Built(Surface(id = "glance", tone = Tone.Neutral, blocks = blocks), chipKeys)
     }
 
