@@ -136,7 +136,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         viewModelScope.launch { graph.ranker.scores.collect { refreshGlance() } }
-        viewModelScope.launch { androidx.compose.runtime.snapshotFlow { Demo.active to Demo.scene }.collect { refreshGlance() } }
+        viewModelScope.launch { Demo.changes.collect { refreshGlance() } }
         viewModelScope.launch { graph.autoReply.events.collect { refreshGlance() } }
         viewModelScope.launch { graph.forYou.items.collect { refreshGlance() } }
         viewModelScope.launch { graph.later.items.collect { refreshGlance() } }   // the "Later · N" pill   // a fresh summary for a chat row

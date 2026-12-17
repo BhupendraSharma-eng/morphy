@@ -30,6 +30,8 @@ import java.time.temporal.TemporalAdjusters
 object Demo {
     var active by mutableStateOf(false)
     var scene by mutableStateOf("home")
+    // Initialize the singleton before snapshotFlow enters its read-only snapshot.
+    val changes = androidx.compose.runtime.snapshotFlow { active to scene }
     /** Sheet the activity should open for the current scene (consumed by MainActivity). */
     var sheet by mutableStateOf<String?>(null)
 
