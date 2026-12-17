@@ -33,7 +33,6 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.background
 import androidx.activity.compose.PredictiveBackHandler
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
@@ -241,6 +240,7 @@ fun HomeScreen(
                   scale(1f / 3f, pivot = Offset.Zero) { this@drawWithContent.drawContent() }
               }
               scale(3f, pivot = Offset.Zero) { drawLayer(backdrop) }
+              drawRect(scheme.scrim, alpha = 0.22f * blurProgress.value.coerceIn(0f, 1f))
           }
       }.then(if (searching) Modifier.clearAndSetSemantics { } else Modifier), userScrollEnabled = !searching, beyondViewportPageCount = sidePages) { page ->
         if (page == 0) { SpacesPage(vm, onAddWidget); return@HorizontalPager }
@@ -407,26 +407,16 @@ fun HomeScreen(
             }
         }
         AppDrawer(vm)
-        val anchor = TransformOrigin(0.5f, 0.95f)
         val motion = MaterialTheme.motionScheme
         val backProgress = remember(searchSession) { Animatable(0f) }
         androidx.compose.animation.AnimatedVisibility(
             visible = searching,
-            modifier = Modifier.fillMaxSize().graphicsLayer {
-                transformOrigin = anchor
-                scaleX = 1f - 0.06f * backProgress.value
-                scaleY = scaleX
-                alpha = 1f - 0.2f * backProgress.value
-                clip = backProgress.value > 0f
-                shape = RoundedCornerShape(28.dp * backProgress.value)
-            },
-            enter = fadeIn(motion.fastEffectsSpec()) +
-                scaleIn(motion.defaultSpatialSpec(), initialScale = 0.92f, transformOrigin = anchor),
-            exit = fadeOut(motion.fastEffectsSpec()) +
-                scaleOut(motion.fastSpatialSpec(), targetScale = 0.96f, transformOrigin = anchor),
+            modifier = Modifier.fillMaxSize(),
+            enter = androidx.compose.animation.EnterTransition.None,
+            exit = androidx.compose.animation.ExitTransition.None,
         ) {
             androidx.compose.runtime.key(searchSession) {
-                HomeSearchOverlay(vm, settings.themedIcons, ::closeSearch)
+                HomeSearchOverlay(vm, settings.themedIcons, { backProgress.value }, ::closeSearch)
             }
         }
         PredictiveBackHandler(enabled = searching) { events ->

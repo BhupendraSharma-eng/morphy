@@ -6,9 +6,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
@@ -72,7 +74,7 @@ import kotlinx.coroutines.withContext
  * A picked result dismisses. Results from an older query are not shown, so a late search cannot be opened.
  */
 @Composable
-internal fun HomeSearchOverlay(vm: HomeViewModel, themed: Boolean, onDismiss: () -> Unit) {
+internal fun AnimatedVisibilityScope.HomeSearchOverlay(vm: HomeViewModel, themed: Boolean, backProgress: () -> Float, onDismiss: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -140,15 +142,28 @@ internal fun HomeSearchOverlay(vm: HomeViewModel, themed: Boolean, onDismiss: ()
 
     Box(Modifier.fillMaxSize().semantics { paneTitle = "Search" }) {
         Box(Modifier.fillMaxSize()
-            .background(scheme.scrim.copy(alpha = 0.22f))
             .pointerInput(Unit) { detectTapGestures { leave() } })
+        val motion = MaterialTheme.motionScheme
+        val anchor = TransformOrigin(0.5f, 1f)
         Surface(
             modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .statusBarsPadding().navigationBarsPadding().imePadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .graphicsLayer {
+                    transformOrigin = anchor
+                    scaleX = 1f - 0.06f * backProgress()
+                    scaleY = scaleX
+                    alpha = 1f - 0.2f * backProgress()
+                }
+                .animateEnterExit(
+                    enter = fadeIn(motion.fastEffectsSpec()) +
+                        scaleIn(motion.defaultSpatialSpec(), initialScale = 0.92f, transformOrigin = anchor),
+                    exit = fadeOut(motion.fastEffectsSpec()) +
+                        scaleOut(motion.fastSpatialSpec(), targetScale = 0.96f, transformOrigin = anchor),
+                ),
             shape = RoundedCornerShape(32.dp),
             color = scheme.surfaceContainerHigh.copy(alpha = 0.88f),
-            shadowElevation = 0.dp,
+            contentColor = scheme.onSurface,
         ) {
           Column(Modifier.fillMaxWidth()) {
             Box(Modifier.weight(1f, fill = false).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
@@ -174,7 +189,7 @@ internal fun HomeSearchOverlay(vm: HomeViewModel, themed: Boolean, onDismiss: ()
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(onClick = { leave() }, shapes = IconButtonDefaults.shapes()) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back")
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = scheme.onSurface)
                 }
                 Surface(
                     shape = RoundedCornerShape(28.dp),
