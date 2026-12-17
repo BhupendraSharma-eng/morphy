@@ -86,7 +86,7 @@ fun AppTile(
     }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.84f else 1f, MaterialTheme.motionScheme.fastSpatialSpec(), label = "press")
+    val scale by animateFloatAsState(if (pressed) 0.92f else 1f, MaterialTheme.motionScheme.fastSpatialSpec(), label = "press")
     val openMenu = LocalAppMenu.current
     val work = remember(app.key) { catalog.isWork(app) }
 
@@ -98,7 +98,11 @@ fun AppTile(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
                     coords[0]?.takeIf { it.isAttached }?.boundsInWindow()?.let { b ->
-                        bhupendra.morphy.device.LaunchOrigin.set(app.key, view, android.graphics.Rect(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()))
+                        val location = IntArray(2)
+                        view.getLocationInWindow(location)
+                        val rect = android.graphics.Rect(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt())
+                        rect.offset(-location[0], -location[1])
+                        bhupendra.morphy.device.LaunchOrigin.set(app.key, view, rect)
                     }
                     onClick()
                 },

@@ -197,6 +197,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         runCatching { vm.graph.spaces.host.stopListening() }
+        vm.drawer.onHomeStopped()
         super.onStop()
     }
 
@@ -246,7 +247,10 @@ class MainActivity : ComponentActivity() {
     /** Pressing Home while already home resets to a calm state. */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        homeTargets.reply(intent)
+        if (!isInMultiWindowMode && !showSettings && !showActivity &&
+            vm.appMenu == null && vm.drawer.value == 0f) {
+            homeTargets.reply(intent)
+        }
         handleResume(intent)
         if (intent.hasCategory(Intent.CATEGORY_HOME)) {
             vm.drawer.close()

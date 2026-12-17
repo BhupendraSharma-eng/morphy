@@ -158,6 +158,9 @@ fun HomeScreen(
     val pageFocus = androidx.compose.ui.platform.LocalFocusManager.current
     val pageKeyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var searching by remember { mutableStateOf(false) }
+    var searchSession by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    var barSnapshot by remember { mutableStateOf("") }
+    val barText = if (searching) barSnapshot else vm.input
     fun closeSearch() {
         if (!searching) return
         searching = false
@@ -213,7 +216,6 @@ fun HomeScreen(
                     if (settings.doubleTapSleep) detectTapGestures(onDoubleTap = { vm.sleepScreen() })
                 }
         ) {
-        CompositionLocalProvider(LocalHomeTargets provides homeTargets) {
         // Only an editor inside a Home card may resize Home, including during search exit.
         var homeFocused by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
@@ -223,7 +225,7 @@ fun HomeScreen(
             val typing = homeFocused && !searching && androidx.compose.foundation.layout.WindowInsets.isImeVisible
             val parked = vm.launcherCalm && !Demo.active
             val showHome = parked || vm.canvas.isEmpty()
-            val offer = if (parked && vm.input.isEmpty()) vm.resumeOffer else null
+            val offer = if (parked && barText.isEmpty()) vm.resumeOffer else null
             val clockExpanded = showHome && !typing && roomForClock
             androidx.compose.runtime.SideEffect { headerWasCompact.value = !clockExpanded }
             Header(
@@ -324,7 +326,11 @@ fun HomeScreen(
                     vm.glance?.let { g ->
                         item(key = "glance") {
                             Entrance("glance", vm.entered) {
-                                SurfaceCard(g, vm.graph.catalog, settings.themedIcons, onAction = { vm.perform(it) })
+                                val exposed = !searching && pager.settledPage == HOME_PAGE &&
+                                    !pager.isScrollInProgress && !listState.isScrollInProgress
+                                CompositionLocalProvider(LocalHomeTargets provides homeTargets.takeIf { exposed }) {
+                                    SurfaceCard(g, vm.graph.catalog, settings.themedIcons, onAction = { vm.perform(it) })
+                                }
                             }
                         }
                     }
@@ -340,10 +346,15 @@ fun HomeScreen(
                         onStop = { vm.graph.runtime.cancelWorkspace(it) },
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                     )
-                    IntentBar(vm, hasMic, onOpenApps, workspace.phase, buttonsOnly) { searching = true }
+                    IntentBar(vm, barText, hasMic, onOpenApps, workspace.phase, buttonsOnly) {
+                        if (!searching && vm.drawer.value == 0f) {
+                            barSnapshot = vm.input
+                            searchSession++
+                            searching = true
+                        }
+                    }
                 }
             }
-        }
         }
         }
       }
@@ -359,8 +370,7 @@ fun HomeScreen(
         AppDrawer(vm)
         val anchor = TransformOrigin(0.5f, 0.95f)
         val motion = MaterialTheme.motionScheme
-        val backProgress = remember { Animatable(0f) }
-        LaunchedEffect(searching) { if (searching) backProgress.snapTo(0f) }
+        val backProgress = remember(searchSession) { Animatable(0f) }
         androidx.compose.animation.AnimatedVisibility(
             visible = searching,
             modifier = Modifier.fillMaxSize().graphicsLayer {
@@ -368,13 +378,17 @@ fun HomeScreen(
                 scaleX = 1f - 0.06f * backProgress.value
                 scaleY = scaleX
                 alpha = 1f - 0.2f * backProgress.value
+                clip = backProgress.value > 0f
+                shape = RoundedCornerShape(28.dp * backProgress.value)
             },
             enter = fadeIn(motion.fastEffectsSpec()) +
                 scaleIn(motion.defaultSpatialSpec(), initialScale = 0.92f, transformOrigin = anchor),
             exit = fadeOut(motion.fastEffectsSpec()) +
                 scaleOut(motion.fastSpatialSpec(), targetScale = 0.96f, transformOrigin = anchor),
         ) {
-            HomeSearchPage(vm, settings.themedIcons, ::closeSearch)
+            androidx.compose.runtime.key(searchSession) {
+                HomeSearchPage(vm, settings.themedIcons, ::closeSearch)
+            }
         }
         PredictiveBackHandler(enabled = searching) { events ->
             try {
@@ -579,6 +593,7 @@ private fun Header(onOpenSettings: () -> Unit, onClear: () -> Unit, showClear: B
 @Composable
 private fun IntentBar(
     vm: HomeViewModel,
+    barText: String,
     hasMic: () -> Boolean,
     onOpenApps: () -> Unit,
     workspacePhase: WorkspacePhase,
@@ -636,7 +651,7 @@ private fun IntentBar(
                     .padding(vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
                     val liveCaption by vm.graph.live.caption.collectAsState()
                     Text(
-                        if (vm.input.isNotEmpty()) vm.input else
+                        if (barText.isNotEmpty()) barText else
                         if (handsFree) liveCaption.ifBlank { "Hands-free · tap the orb to end" }.let { c ->
                             val usd by vm.graph.live.sessionUsd.collectAsState()
                             if (usd >= 0.005) "$c  ·  ≈ \$${"%.2f".format(usd)}" else c
@@ -652,7 +667,7 @@ private fun IntentBar(
                 Spacer(Modifier.size(12.dp))   // breathing room between the text and the button
                 val popSpec = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
                 AnimatedContent(
-                    targetState = when { busy -> 2; vm.input.isNotBlank() -> 1; else -> 0 },
+                    targetState = when { busy -> 2; barText.isNotBlank() -> 1; else -> 0 },
                     transitionSpec = { (scaleIn(popSpec) + fadeIn()) togetherWith (scaleOut() + fadeOut()) },
                     label = "barAction",
                 ) { state ->

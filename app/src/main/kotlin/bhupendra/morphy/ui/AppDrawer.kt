@@ -94,7 +94,10 @@ class DrawerState(private val scope: CoroutineScope) {
 
     fun open() = animateTo(1f, 0f)
     fun close() = animateTo(0f, 0f)
-    fun snapClosed() { settling?.cancel(); value = 0f }
+    private var launched = false
+    fun onAppLaunched() { launched = true }
+    fun onHomeStopped() { if (launched) snapClosed() }
+    fun snapClosed() { launched = false; settling?.cancel(); value = 0f }
 
     private fun animateTo(target: Float, velocity: Float) {
         settling?.cancel()
@@ -237,7 +240,6 @@ fun AppDrawer(vm: HomeViewModel) {
     val grid = rememberLazyGridState()
     val swipe = remember(drawer) { DrawerSwipe(drawer) }
     val connection = remember(swipe) { SwipeConnection(swipe) }
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
 
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     // Opening drops the home input's focus so its keyboard goes away (swiping up from a focused input bar).
@@ -289,9 +291,7 @@ fun AppDrawer(vm: HomeViewModel) {
             ) {
                 items(shown, key = { it.key }) { app ->
                     AppTile(app, vm.graph.catalog, settings.themedIcons, modifier = Modifier.animateItem(), onClick = {
-                        vm.graph.catalog.launch(app)
-                        // The app is zooming in from the icon; tuck the drawer away underneath it.
-                        scope.launch { delay(400); drawer.snapClosed() }
+                        if (vm.graph.catalog.launch(app)) drawer.onAppLaunched()
                     })
                 }
             }

@@ -74,6 +74,11 @@ internal fun HomeSearchPage(vm: HomeViewModel, themed: Boolean, onDismiss: () ->
     val haptics = LocalHapticFeedback.current
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
+    var field by remember {
+        mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(
+            vm.input, androidx.compose.ui.text.TextRange(vm.input.length),
+        ))
+    }
     val apps by vm.graph.catalog.apps.collectAsState()
 
     var results by remember { mutableStateOf(SearchResults.Empty) }
@@ -168,8 +173,15 @@ internal fun HomeSearchPage(vm: HomeViewModel, themed: Boolean, onDismiss: () ->
                                 overflow = TextOverflow.Ellipsis,
                             )
                             BasicTextField(
-                                value = query,
-                                onValueChange = { if (!leaving) vm.input = it },
+                                value = if (field.text == query) field else androidx.compose.ui.text.input.TextFieldValue(
+                                    query, androidx.compose.ui.text.TextRange(query.length),
+                                ),
+                                onValueChange = {
+                                    if (frozenQuery == null) {
+                                        field = it
+                                        if (it.text != vm.input) vm.input = it.text
+                                    }
+                                },
                                 singleLine = false,
                                 maxLines = 4,
                                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
@@ -188,7 +200,14 @@ internal fun HomeSearchPage(vm: HomeViewModel, themed: Boolean, onDismiss: () ->
                             exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) + scaleOut(MaterialTheme.motionScheme.fastSpatialSpec(), targetScale = 0.8f),
                         ) {
                             IconButton(
-                                onClick = { if (!leaving) vm.input = "" },
+                                onClick = {
+                                    if (!leaving) {
+                                        field = androidx.compose.ui.text.input.TextFieldValue()
+                                        vm.input = ""
+                                        focus.requestFocus()
+                                        keyboard?.show()
+                                    }
+                                },
                                 shapes = IconButtonDefaults.shapes(),
                             ) { Icon(Icons.Rounded.Close, "Clear") }
                         }
@@ -210,7 +229,7 @@ internal fun HomeSearchPage(vm: HomeViewModel, themed: Boolean, onDismiss: () ->
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                 when {
                     query.isBlank() -> FrequentApps(vm, themed, apps, onOpen = { leave(picked = true) })
-                    fresh && !shown.isEmpty -> Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    !shown.isEmpty -> Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
                         SearchPanel(shown, vm, themed, canOpen = {
                             frozenQuery == null && vm.input == shownSettled
                         }) { leave(picked = true) }

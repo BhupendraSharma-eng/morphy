@@ -347,7 +347,12 @@ class AppCatalog(private val context: Context, private val scope: CoroutineScope
         val opts = origin?.let { (v, r) ->
             android.app.ActivityOptions.makeScaleUpAnimation(v, r.left, r.top, r.width(), r.height()).toBundle()
         }
-        launcherApps.startMainActivity(e.component, e.user, origin?.second, opts)
+        val screenBounds = origin?.let { (view, rect) ->
+            val location = IntArray(2)
+            view.getLocationOnScreen(location)
+            android.graphics.Rect(rect).apply { offset(location[0], location[1]) }
+        }
+        launcherApps.startMainActivity(e.component, e.user, screenBounds, opts)
         prefs.edit { putInt(e.pkg, launches(e) + 1) }
         habits.recordLaunch(e.pkg)
         true
