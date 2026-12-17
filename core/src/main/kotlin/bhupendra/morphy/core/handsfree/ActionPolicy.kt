@@ -36,7 +36,7 @@ object HandsFreeActionPolicy {
         "flashlight", "set_volume", "media_control", "play_media", "device_status", "open_url", "navigate",
         "find_contact", "call", "send_sms", "read_sms", "add_event", "open_settings", "get_notifications",
         "reply_in_chat", "remember", "add_auto_reply", "list_auto_replies", "search_news", "web_search",
-        "later_items", "look_at_screen",
+        "later_items", "look_at_screen", "operate_phone",
     )
 
     fun isSensitiveExternal(name: String): Boolean = name in sensitiveExternal

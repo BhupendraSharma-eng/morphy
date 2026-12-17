@@ -57,6 +57,9 @@ object OperatorTrace {
 class OperatorTool(
     private val settings: SettingsStore,
     private val routeFacts: (String) -> RouteInput = { RouteInput() },
+    private val context: android.content.Context? = null,
+    private val catalog: bhupendra.morphy.device.AppCatalog? = null,
+    private val notifierProvider: () -> bhupendra.morphy.agent.TaskNotifier? = { null },
 ) : Tool {
 
     override val spec = ToolSpec(
@@ -97,8 +100,9 @@ class OperatorTool(
         val offerStructured = attention != Attention.Visible && why.isNullOrBlank() &&
             !bhupendra.morphy.device.ToolTiers.recentlyLooked() &&
             bhupendra.morphy.device.ToolTiers.shouldBounce(task)
+        val facts = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { routeFacts(task) }
         val decision = selectRoute(
-            routeFacts(task).copy(explicitAttention = attention, structuredDeclined = !offerStructured),
+            facts.copy(explicitAttention = attention, structuredDeclined = !offerStructured),
         )
         return when (decision.backendNeed()) {
             bhupendra.morphy.core.operator.ScreenBackendNeed.None -> when (decision) {
@@ -109,12 +113,7 @@ class OperatorTool(
                     task, why,
                 )
             }
-            // Quiet never falls through to the accessibility service, even if a host was reported up
-            // but this build has no session client.
-            bhupendra.morphy.core.operator.ScreenBackendNeed.QuietHost -> rejectedOutcome(
-                afterQuietFailure(ReasonCode.HOST_UNAVAILABLE, "No quiet session client is wired in this build."),
-                task, why,
-            )
+            bhupendra.morphy.core.operator.ScreenBackendNeed.QuietHost -> runQuiet(task, why)
             bhupendra.morphy.core.operator.ScreenBackendNeed.VisibleAccessibility -> runVisible(task, why, args)
         }
     }
@@ -148,6 +147,114 @@ class OperatorTool(
         put("attention", "visible")
         if (!why.isNullOrBlank()) put("why_not_simpler", why)
     }.toString()
+
+    /**
+     * Isolated virtual-display backend via `MorphyHost`. Never touches display 0 and never
+     * falls back to [OperatorService] on failure.
+     */
+    private suspend fun runQuiet(task: String, why: String?): ToolOutcome {
+        val ctx = context ?: return rejectedOutcome(
+            afterQuietFailure(ReasonCode.HOST_UNAVAILABLE, "No quiet session context is available."),
+            task, why,
+        )
+        val s = settings.state.value
+        val provider = s.provider() ?: return rejectedOutcome(
+            afterQuietFailure(ReasonCode.UNSUPPORTED, "No AI brain connected."),
+            task, why,
+        )
+        val targetApp = resolveTargetApp(task) ?: return rejectedOutcome(
+            afterQuietFailure(ReasonCode.UNSUPPORTED, "Could not identify which app to open on the virtual display."),
+            task, why,
+        )
+        val opened = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            QuietHostClient(ctx, catalog).openSession(targetApp.pkg)
+        }
+        val session = when (opened) {
+            is QuietHostOpenResult.Failed -> return rejectedOutcome(
+                afterQuietFailure(opened.code, opened.explanation),
+                task, why,
+            )
+            is QuietHostOpenResult.Opened -> opened.session
+        }
+
+        val notifier = notifierProvider()
+        val startedWallMs = System.currentTimeMillis()
+        OperatorTrace.sink(ctx)("=== quiet task (${s.autonomy}, ${s.model}, display=${session.displayId}, app=${targetApp.pkg}): $task" +
+            (why?.let { "\n    why operator: $it" } ?: ""))
+        notifier?.showQuietTask(session.sessionId, "Running in ${targetApp.label}…", startedWallMs)
+
+        val quietUi = object : bhupendra.morphy.core.operator.OperatorUi {
+            override suspend fun status(text: String) {
+                notifier?.showQuietTask(session.sessionId, text.take(80), startedWallMs)
+            }
+            override suspend fun confirm(question: String): Boolean = false
+            override suspend fun choose(question: String, options: List<String>): String? = null
+        }
+
+        var stopReceiver: android.content.BroadcastReceiver? = null
+        val result: OperatorResult? = try {
+            coroutineScope {
+                val run = async(kotlinx.coroutines.Dispatchers.IO) {
+                    OperatorLoop(
+                        provider, session, quietUi,
+                        maxSteps = s.autonomy.operatorSteps,
+                        ownerName = s.userName.ifBlank { "the user" },
+                        autonomy = s.autonomy,
+                        deepEffort = s.mainEffort?.takeIf { it != "low" },
+                        trace = OperatorTrace.sink(ctx),
+                    ).run(task)
+                }
+                val receiver = object : android.content.BroadcastReceiver() {
+                    override fun onReceive(c: android.content.Context?, intent: android.content.Intent?) {
+                        session.stop()
+                        run.cancel()
+                    }
+                }
+                stopReceiver = receiver
+                runCatching {
+                    ctx.registerReceiver(
+                        receiver,
+                        android.content.IntentFilter(bhupendra.morphy.agent.TaskNotifier.ACTION_QUIET_STOP),
+                        android.content.Context.RECEIVER_NOT_EXPORTED,
+                    )
+                }
+                try {
+                    run.await()
+                } catch (e: CancellationException) {
+                    session.stop()
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
+            }
+        } finally {
+            stopReceiver?.let { runCatching { ctx.unregisterReceiver(it) } }
+            notifier?.clearQuietTask()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { session.close() }
+        }
+
+        if (session.secureBlocked) {
+            return rejectedOutcome(
+                afterQuietFailure(ReasonCode.DENIED, "A protected (FLAG_SECURE) window was detected on the virtual display."),
+                task, why,
+            )
+        }
+        return ToolOutcome(when {
+            result == null -> "Quiet virtual-display task was stopped. Your screen was not disturbed."
+            result.success -> "Done quietly on the background display in ${result.steps} steps: ${result.summary}."
+            else -> "Quiet virtual-display task did not finish after ${result.steps} steps: ${result.summary}."
+        })
+    }
+
+    private fun resolveTargetApp(task: String): bhupendra.morphy.device.AppEntry? {
+        val apps = catalog?.apps?.value.orEmpty()
+        if (apps.isEmpty()) return null
+        val lower = task.lowercase()
+        return apps
+            .sortedByDescending { it.label.length }
+            .firstOrNull { app ->
+                app.label.length >= 2 && lower.contains(app.label.lowercase())
+            }
+    }
 
     /** Physical accessibility backend. Only called after an explicit visible choice. */
     private suspend fun runVisible(task: String, why: String?, args: JsonObject): ToolOutcome {

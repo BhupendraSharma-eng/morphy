@@ -84,6 +84,45 @@ class TaskNotifier(private val context: Context) {
             .onFailure { android.util.Log.w("MorphyCatalog", "catalog clear failed: ${it.javaClass.simpleName}") }
     }
 
+    /**
+     * Ongoing status + Stop action for a quiet virtual-display session (`morphy_catalog` channel).
+     */
+    fun showQuietTask(sessionId: String, statusText: String, whenWallMs: Long) {
+        nm.createNotificationChannel(NotificationChannel(CHANNEL_CATALOG, "Background virtual display", NotificationManager.IMPORTANCE_LOW).apply {
+            description = "While Morphy operates an app on its isolated virtual display"
+            setSound(null, null)
+            enableVibration(false)
+        })
+        val open = PendingIntent.getActivity(
+            context, 0,
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stop = PendingIntent.getBroadcast(
+            context, sessionId.hashCode(),
+            Intent(ACTION_QUIET_STOP).setIdentifier(sessionId).setPackage(context.packageName),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val builder = Notification.Builder(context, CHANNEL_CATALOG)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle("Morphy · Background display")
+            .setContentText(statusText)
+            .setStyle(Notification.BigTextStyle().bigText(statusText))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setWhen(whenWallMs)
+            .setShowWhen(true)
+            .setUsesChronometer(true)
+            .setCategory(Notification.CATEGORY_PROGRESS)
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "Stop", stop).build())
+        runCatching { nm.notify(TAG_QUIET, 2, builder.build()) }
+    }
+
+    fun clearQuietTask() {
+        runCatching { nm.cancel(TAG_QUIET, 2) }
+    }
+
     /** The evening nudge about the Later shelf: silent, low importance, one at a time. Opens Spaces. */
     fun laterReminder(count: Int) {
         nm.createNotificationChannel(NotificationChannel(CHANNEL_QUIET, "Later reminders", NotificationManager.IMPORTANCE_LOW).apply {
@@ -150,6 +189,8 @@ class TaskNotifier(private val context: Context) {
         const val PAGE_SPACES = "spaces"
         const val CHANNEL_CATALOG = "morphy_catalog"
         const val TAG_CATALOG = "catalog"
+        const val TAG_QUIET = "quiet_display"
         const val ACTION_CATALOG_STOP = "bhupendra.morphy.action.CATALOG_STOP"
+        const val ACTION_QUIET_STOP = "bhupendra.morphy.action.QUIET_STOP"
     }
 }

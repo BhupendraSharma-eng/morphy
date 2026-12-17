@@ -115,9 +115,13 @@ class AppGraph(val app: Application) {
     /** No package has passed quiet-screen tests in M0. An empty registry keeps quiet mode off. */
     val quietCapabilities = CapabilityRegistry()
     val registry: ToolRegistry = ToolRegistry((tools.all + autoTools.all + web.all + RenderUiTool() +
-        AskUserTool { surface -> runtime.prompt(surface) } + OperatorTool(settings) { task ->
-            routeFacts(catalog, quietCapabilities, task)
-        } + bhupendra.morphy.data.KeepTrackTool(spaces) + bhupendra.morphy.data.LaterTool(later) + lookAtScreen +
+        AskUserTool { surface -> runtime.prompt(surface) } + OperatorTool(
+            settings = settings,
+            routeFacts = { task -> routeFacts(app, catalog, quietCapabilities, task) },
+            context = app,
+            catalog = catalog,
+            notifierProvider = { taskNotifier },
+        ) + bhupendra.morphy.data.KeepTrackTool(spaces) + bhupendra.morphy.data.LaterTool(later) + lookAtScreen +
         bhupendra.morphy.auto.ReplyInChatTool { forYou }).map(ledger::wrap))   // lazy: forYou is built after the runtime
 
     private val historyFile = File(app.filesDir, "conversation.json")

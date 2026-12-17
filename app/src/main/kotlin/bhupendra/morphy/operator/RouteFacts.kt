@@ -1,28 +1,35 @@
 package bhupendra.morphy.operator
 
+import android.content.Context
 import android.content.pm.ShortcutInfo
 import bhupendra.morphy.core.operator.CapabilityRegistry
 import bhupendra.morphy.core.operator.RouteInput
 import bhupendra.morphy.core.operator.StructuredCandidate
-import bhupendra.morphy.core.operator.UnavailableQuietHost
 import bhupendra.morphy.core.operator.shortcutDestinationVerified
 import bhupendra.morphy.device.AppCatalog
 import bhupendra.morphy.device.ShortcutEntry
 
 /**
- * Facts for one operate_phone call. Quiet support comes only from the reviewed registry, and the
- * host view is the installed client — [UnavailableQuietHost] until a real host is wired.
+ * Facts for one operate_phone call. Probes [QuietHostClient] (`org.morphy.host.MorphyHostService`)
+ * verified by `HOST_SIGNER_SHA256`; falls back to unavailable when the host is absent or unpinned.
  */
-internal fun routeFacts(catalog: AppCatalog, capabilities: CapabilityRegistry, task: String): RouteInput {
+internal fun routeFacts(
+    context: Context,
+    catalog: AppCatalog,
+    capabilities: CapabilityRegistry,
+    task: String,
+): RouteInput {
     val structured = catalog.shortcutsForGoal(task, 6).map { it.toCandidate() }
-    val host = UnavailableQuietHost.view()
+    val probe = QuietHostClient(context, catalog).probe()
+    val host = probe.view
+    val quietCapable = host.available && host.compatible
     return RouteInput(
         structured = structured,
-        quietSupported = structured.any { capabilities.quietLookup(it.ownerPackage) != null },
-        quietConsent = false,
+        quietSupported = quietCapable || structured.any { capabilities.quietLookup(it.ownerPackage) != null },
+        quietConsent = quietCapable,
         hostAvailable = host.available,
         hostCompatible = host.compatible,
-        sessionBusy = false,
+        sessionBusy = probe.busy,
     )
 }
 

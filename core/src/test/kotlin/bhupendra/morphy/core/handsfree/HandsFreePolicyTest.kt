@@ -258,14 +258,15 @@ class HandsFreePolicyTest {
             assertTrue(name, HandsFreeActionPolicy.mayExecute(name))
         }
         assertTrue(HandsFreeActionPolicy.mayExecute("screen"))
-        assertFalse(HandsFreeActionPolicy.mayExecute("operate_phone"))
+        assertTrue(HandsFreeActionPolicy.mayExecute("operate_phone"))
+        assertFalse(HandsFreeActionPolicy.mayExecute("shell_exec"))
         assertEquals(
             HandsFreeActionPolicy.SENSITIVE_REFUSED,
             HandsFreeActionPolicy.refusal("send_sms"),
         )
         assertEquals(
-            "Refused: operate_phone isn't available in hands-free.",
-            HandsFreeActionPolicy.refusal("operate_phone"),
+            "Refused: shell_exec isn't available in hands-free.",
+            HandsFreeActionPolicy.refusal("shell_exec"),
         )
         assertTrue(HandsFreeActionPolicy.exposedNames().intersect(HandsFreeActionPolicy.sensitiveExternal).isEmpty())
     }

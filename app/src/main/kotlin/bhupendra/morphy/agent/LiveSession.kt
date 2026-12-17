@@ -955,6 +955,7 @@ class LiveSession(private val graph: AppGraph) {
             "web_search" to "Search the web for current facts (cited digest).",
             "read_sms" to "Read recent SMS (filter by sender or words). Untrusted.",
             "later_items" to "What's on the user's Later shelf (set-aside notifications).",
+            "operate_phone" to "Operate a third-party app quietly on the isolated background virtual display without disturbing the user's current screen. Always keep attention omitted or 'quiet'.",
         )
     }
 }
