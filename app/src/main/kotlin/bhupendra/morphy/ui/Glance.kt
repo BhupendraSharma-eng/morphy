@@ -41,14 +41,14 @@ class Glance(private val graph: AppGraph, private val context: Context) {
         }
         val battery = t.batteryPercent()
         val blocks = mutableListOf<Block>()
-        blocks += Block.Heading(greeting, eyebrow = when {
-            battery <= 20 && !t.isCharging() -> "Battery is getting low"
-            hour in 5..11 -> "Here's your start"
-            hour >= 22 || hour < 5 -> "Winding down"
-            else -> "Here's what's up"
-        })
-        blocks += Block.Metric("$battery%", if (t.isCharging()) "Charging" else "Battery", if (t.isCharging()) "⚡" else "🔋")
-        t.nextAlarm()?.let { blocks += Block.Metric(it, "Next alarm", "⏰") }
+        val charging = t.isCharging()
+        blocks += Block.Heading(greeting, eyebrow = if (battery <= 20 && !charging) "Battery is getting low" else null)
+        blocks += Block.Metric("$battery%", if (charging) "Charging" else "Battery", if (charging) "⚡" else "🔋")
+        t.nextAlarm()?.let { next ->
+            // Keep the time stable as the day rolls over. Only the caption changes.
+            val day = next.substringBeforeLast(' ', "").replaceFirstChar { it.titlecase() }
+            blocks += Block.Metric(next.substringAfterLast(' '), day.ifBlank { "Next alarm" }, "⏰")
+        }
 
         val hasAccess = Demo.active || NotificationFeed.hasAccess(context)
         val notifs = if (Demo.active) Demo.notifications else NotificationFeed.items.value
@@ -106,8 +106,8 @@ class Glance(private val graph: AppGraph, private val context: Context) {
             ButtonSpec("Let me see notifications", Action.RequestPermission(DeviceTools.PERMISSION_NOTIFICATIONS), ButtonStyle.Tonal)
         ))
         // The apps you're likeliest to want now, last — the bottom of the card is nearest your thumb.
-        val apps = if (Demo.active) emptyList() else graph.catalog.frequent(4)
-        if (apps.isNotEmpty()) blocks += Block.Apps(apps.map { it.pkg })
+        val apps = if (Demo.active) emptyList() else graph.catalog.frequent(8)
+        apps.chunked(4).forEach { row -> blocks += Block.Apps(row.map { it.pkg }) }
         return Built(Surface(id = "glance", tone = Tone.Neutral, blocks = blocks), chipKeys)
     }
 

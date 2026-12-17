@@ -8,6 +8,9 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.draw.drawWithContent
@@ -146,10 +149,23 @@ fun SurfaceCard(
         val groups = remember(surface.blocks) { groupMetrics(surface.blocks) }
         groups.forEach { g ->
             when (g) {
-                is List<*> -> FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                is List<*> -> if (surface.id == "glance") {
+                    GlanceMetrics(g.filterIsInstance<Block.Metric>(), colors)
+                } else FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     g.filterIsInstance<Block.Metric>().forEach { MetricTile(it, colors) }
                 }
                 // Inputs belong to question cards (form); on a display card show their content as plain text.
+                is Block.Apps -> if (surface.id == "glance") {
+                    val all by catalog.apps.collectAsState()
+                    val apps = remember(g.apps, all) { g.apps.mapNotNull { catalog.resolve(it) }.distinctBy { it.key } }
+                    Row(Modifier.fillMaxWidth()) {
+                        apps.forEach { app ->
+                            AppTile(app, catalog, themedIcons, onClick = { onAction(Action.Launch(app.pkg)) },
+                                modifier = Modifier.weight(1f), iconSize = 52.dp)
+                        }
+                        repeat((4 - apps.size).coerceAtLeast(0)) { Box(Modifier.weight(1f)) }
+                    }
+                } else BlockView(g, colors, catalog, themedIcons, onAction, rawAction = outerAction)
                 is Block.Input -> if (surface.form != null) InputView(g, form, colors, inputsEnabled)
                     else listOfNotNull(g.initial, g.placeholder, g.label).firstOrNull { it.isNotBlank() }?.let {
                         Text(richText(it), style = MaterialTheme.typography.bodyLarge, color = colors.content)
@@ -195,6 +211,38 @@ private fun groupMetrics(blocks: List<Block>): List<Any> {
     }
     if (run.isNotEmpty()) out.add(run.toList())
     return out
+}
+
+@Composable
+private fun GlanceMetrics(metrics: List<Block.Metric>, colors: ToneColors) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val available = maxWidth.value / LocalDensity.current.fontScale
+        val columns = when {
+            available < 194f -> 1
+            available < 302f || metrics.size == 4 -> 2
+            else -> 3
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            metrics.chunked(columns).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { metric ->
+                        Column(
+                            Modifier.weight(1f).semantics(mergeDescendants = true) {}
+                                .background(colors.tile, RoundedCornerShape(18.dp))
+                                .padding(horizontal = 6.dp, vertical = 9.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                metric.icon?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
+                                Text(metric.value, style = MaterialTheme.typography.titleMediumEmphasized, color = colors.content)
+                            }
+                            Text(metric.label, style = MaterialTheme.typography.labelMedium, color = colors.content.copy(alpha = 0.8f))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
