@@ -8,7 +8,8 @@ import android.content.Context
 import android.content.Intent
 import bhupendra.morphy.MainActivity
 import bhupendra.morphy.R
-import bhupendra.morphy.core.catalog.LOOKUP_PROGRESS
+import bhupendra.morphy.core.workspace.WorkspacePhase
+import bhupendra.morphy.core.workspace.workspaceNotice
 
 /**
  * Tells you about conversations that kept working after you left them: when one finishes, or when it needs your
@@ -31,8 +32,17 @@ class TaskNotifier(private val context: Context) {
 
     fun clear(conversationId: String) = nm.cancel(TAG, conversationId.hashCode())
 
-    /** Quiet ongoing note for an offline catalog read. Stop cancels it even if the conversation isn't in front. */
-    fun showReturnLookup(itemName: String, id: String) {
+    /**
+     * Status for the single catalog task. Text comes only from [workspaceNotice], so a return date,
+     * order id, or catalog id on the workspace never reaches the shade. Stop is attached only while
+     * that phase can still be cancelled, and the action is stamped with [id].
+     */
+    fun showWorkspace(id: String, phase: WorkspacePhase, whenWallMs: Long) {
+        val notice = workspaceNotice(phase)
+        if (id.isEmpty() || notice == null) {
+            clearReturnLookup()
+            return
+        }
         nm.createNotificationChannel(NotificationChannel(CHANNEL_CATALOG, "Catalog lookup", NotificationManager.IMPORTANCE_LOW).apply {
             description = "While Morphy checks a demo return deadline on this phone"
             setSound(null, null)
@@ -43,27 +53,28 @@ class TaskNotifier(private val context: Context) {
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val stop = PendingIntent.getBroadcast(
-            context, 1,
-            Intent(ACTION_CATALOG_STOP).setIdentifier(id).setPackage(context.packageName),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val summary = "$LOOKUP_PROGRESS\n$itemName\nMorphy display fixture. Nothing on your phone changes."
-        runCatching {
-            nm.notify(TAG_CATALOG, 1, Notification.Builder(context, CHANNEL_CATALOG)
-                .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setContentTitle("Morphy")
-                .setContentText(LOOKUP_PROGRESS)
-                .setStyle(Notification.BigTextStyle().bigText(summary))
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setUsesChronometer(true)
-                .setWhen(System.currentTimeMillis())
-                .setCategory(Notification.CATEGORY_PROGRESS)
-                .setContentIntent(open)
-                .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "Stop", stop).build())
-                .build())
+        val builder = Notification.Builder(context, CHANNEL_CATALOG)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle(notice.title)
+            .setContentText(notice.text)
+            .setStyle(Notification.BigTextStyle().bigText(notice.text))
+            .setOngoing(notice.ongoing)
+            .setOnlyAlertOnce(true)
+            .setWhen(whenWallMs)
+            .setShowWhen(true)
+            .setCategory(if (notice.ongoing) Notification.CATEGORY_PROGRESS else Notification.CATEGORY_STATUS)
+            .setContentIntent(open)
+        if (notice.ongoing) builder.setUsesChronometer(true)
+        else builder.setUsesChronometer(false).setAutoCancel(true)
+        if (notice.stoppable) {
+            val stop = PendingIntent.getBroadcast(
+                context, id.hashCode(),
+                Intent(ACTION_CATALOG_STOP).setIdentifier(id).setPackage(context.packageName),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            builder.addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "Stop", stop).build())
         }
+        runCatching { nm.notify(TAG_CATALOG, 1, builder.build()) }
     }
 
     fun clearReturnLookup() = nm.cancel(TAG_CATALOG, 1)

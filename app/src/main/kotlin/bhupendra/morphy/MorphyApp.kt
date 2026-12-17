@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import bhupendra.morphy.agent.AgentRuntime
 import bhupendra.morphy.agent.Ledger
+import bhupendra.morphy.agent.publishWorkspace
 import bhupendra.morphy.auto.AutoReplyEngine
 import bhupendra.morphy.auto.AutoReplyTools
 import bhupendra.morphy.auto.RuleStore
@@ -175,12 +176,16 @@ class AppGraph(val app: Application) {
         runtime.onDemoAudit = { sku, consent, outcome, ms ->
             ledger.record(bhupendra.morphy.agent.Origin.User, "Demo catalog lookup", demoAuditDetail(sku, consent), demoAuditResult(outcome, ms))
         }
-        runtime.onDemoWorking = { item, id ->
-            if (item == null) taskNotifier.clearReturnLookup() else taskNotifier.showReturnLookup(item, id)
+        // The shade follows the workspace phase. Stop carries that task's id and cannot hit a newer one.
+        scope.launch(Dispatchers.Main.immediate) {
+            runtime.workspace.collect { taskNotifier.publishWorkspace(it) }
         }
         app.registerReceiver(
             object : BroadcastReceiver() {
-                override fun onReceive(context: Context?, intent: Intent?) { runtime.stopCatalog(intent?.identifier) }
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    val id = intent?.identifier ?: return
+                    runtime.cancelWorkspace(id)
+                }
             },
             IntentFilter(bhupendra.morphy.agent.TaskNotifier.ACTION_CATALOG_STOP),
             Context.RECEIVER_NOT_EXPORTED,

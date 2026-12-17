@@ -13,6 +13,9 @@ import bhupendra.morphy.core.catalog.STOPPED_BEFORE_READ
 import bhupendra.morphy.core.catalog.decideDemo
 import bhupendra.morphy.core.catalog.presentCatalog
 import bhupendra.morphy.core.catalog.stoppedCatalog
+import bhupendra.morphy.core.workspace.Workspace
+import bhupendra.morphy.core.workspace.WorkspacePhase
+import bhupendra.morphy.core.workspace.WorkspaceState
 import bhupendra.morphy.core.llm.LlmProvider
 import bhupendra.morphy.core.llm.complete
 import bhupendra.morphy.core.surface.Action
@@ -39,6 +42,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -117,13 +121,34 @@ class AgentRuntime(
     var demoLookup: suspend (String) -> CatalogReading = { CatalogReading(CatalogCodes.UNAVAILABLE, "", "") }
     /** Redacted access record: sku, consent, outcome token, duration. Never a return date. */
     var onDemoAudit: (sku: String, consent: String, outcome: String, durationMs: Long) -> Unit = { _, _, _, _ -> }
-    /** Item name while the host call is in flight, or null when it isn't. */
+    /** Item name while the host call is in flight, or null when it isn't. Notifications follow [workspace]. */
     var onDemoWorking: (String?, String) -> Unit = { _, _ -> }
-    private var catalogRead: Pair<String, Job>? = null
 
-    fun stopCatalog(id: String?) {
-        catalogRead?.takeIf { it.first == id }?.second?.cancel()
+    private val elapsedNow = { android.os.SystemClock.elapsedRealtime() }
+    private val workspaceModel = Workspace(clock = elapsedNow)
+    /**
+     * The one catalog task. Phases are the real consent, read, and terminal result — not a progress estimate.
+     * [WorkspaceState.startedAtMs] is elapsedRealtime from when consent opened.
+     */
+    val workspace: StateFlow<WorkspaceState> = workspaceModel.state
+    private val liveWorkspace = AtomicReference<LiveWorkspace?>(null)
+
+    /**
+     * Stop the open task with this id. A blank id, a finished task, or a Stop left over from an earlier
+     * task does nothing, including when a newer task is already open.
+     */
+    fun cancelWorkspace(id: String) {
+        if (id.isEmpty()) return
+        val current = liveWorkspace.get() ?: return
+        if (current.id != id) return
+        val phase = workspaceModel.state.value.phase
+        if (workspaceModel.state.value.id != id) return
+        if (phase != WorkspacePhase.APPROVAL && phase != WorkspacePhase.RUNNING) return
+        current.job.cancel()
     }
+
+    /** Same fence as [cancelWorkspace]. A missing id does not stop whatever is open. */
+    fun stopCatalog(id: String?) = cancelWorkspace(id.orEmpty())
 
     private var pendingDemo: List<DemoItem>? = null
     private var demoEpoch = 0
@@ -302,8 +327,16 @@ class AgentRuntime(
 
     private fun runDemo(text: String, remembered: List<DemoItem>?, speak: ((String) -> Unit)?) {
         val turn = decideDemo(text, remembered)
-        pendingDemo = turn.pending
         val session = foreground
+        // releaseTurn cancels the prior job. Check before touching the live approval or read.
+        val phase = workspace.value.phase
+        if (phase == WorkspacePhase.APPROVAL || phase == WorkspacePhase.RUNNING) {
+            val decision = turn.decision
+            if (decision is DemoDecision.Ready) showCatalogBusy(session, decision.item)
+            else add(session, CanvasItem.Notice("Finish or stop the current lookup first.", error = false))
+            return
+        }
+        pendingDemo = turn.pending
         when (val decision = turn.decision) {
             is DemoDecision.Ignore -> return
             is DemoDecision.Clarify -> {
@@ -322,72 +355,111 @@ class AgentRuntime(
                 add(session, CanvasItem.Notice(decision.message, error = false))
             }
             is DemoDecision.Ready -> {
-                releaseTurn(session)
+                val previous = releaseTurn(session)
                 add(session, CanvasItem.UserEcho(text))
-                startCatalogLookup(session, decision.item, speak)
+                startCatalogLookup(session, decision.item, speak, previous)
             }
         }
     }
 
-    private fun releaseTurn(session: Session) {
-        session.turn?.cancel()
+    private fun releaseTurn(session: Session): Job? {
+        val job = session.turn
+        job?.cancel()
         session.turn = null
+        return job
     }
 
-    private fun startCatalogLookup(session: Session, item: DemoItem, speak: ((String) -> Unit)?) {
+    private fun startCatalogLookup(session: Session, item: DemoItem, speak: ((String) -> Unit)?, previous: Job?) {
         session.turn = scope.launch(Dispatchers.Main.immediate + OriginElement(Origin.User) + SessionElement(session)) {
-            session.turn = coroutineContext[Job]
-            val job = session.turn
-            var reading = false
-            var progressId: String? = null
-            var started = 0L
+            val job = coroutineContext[Job]!!
+            session.turn = job
             try {
-                val allowed = prompt(consentSurface(item))
-                if (allowed == null) {
-                    add(session, CanvasItem.Notice(CONSENT_DECLINED, error = false))
-                    onDemoAudit(item.sku, "cancel", "declined", 0)
-                    return@launch
-                }
-                reading = true
-                busyFor(session, Busy.Acting(LOOKUP_PROGRESS))
-                val id = java.util.UUID.randomUUID().toString()
-                progressId = id
-                add(session, CanvasItem.Card(progressSurface(id, item)))
-                catalogRead = id to checkNotNull(job)
-                onDemoWorking(item.name, id)
-                started = android.os.SystemClock.elapsedRealtime()
-                val shown = try {
-                    val result = withContext(Dispatchers.IO) { demoLookup(item.sku) }
-                    ensureActive()
-                    presentCatalog(result, item.name, retrievedNow())
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    android.util.Log.w("MorphyCatalog", "lookup failed: ${failure.javaClass.simpleName}")
-                    presentCatalog(CatalogReading(CatalogCodes.UNAVAILABLE, "", ""), item.name, retrievedNow())
+                if (previous != null && previous !== job) {
+                    previous.cancel()
+                    previous.join()
                 }
                 ensureActive()
-                replaceItem(session, id, CanvasItem.Card(resultSurface(id, item.sku, shown)))
-                onDemoAudit(item.sku, "allow", shown.audit, android.os.SystemClock.elapsedRealtime() - started)
-                if (!shown.title.isBlank()) speak?.invoke(shown.title)
-            } catch (cancelled: CancellationException) {
-                if (reading) {
-                    val id = progressId
-                    val shown = stoppedCatalog(item.name)
-                    val card = CanvasItem.Card(resultSurface(id ?: java.util.UUID.randomUUID().toString(), item.sku, shown))
-                    if (id == null) add(session, card) else replaceItem(session, id, card)
-                    val elapsed = if (started == 0L) 0 else android.os.SystemClock.elapsedRealtime() - started
-                    onDemoAudit(item.sku, "allow", "stopped", elapsed)
-                } else {
-                    add(session, CanvasItem.Notice(STOPPED_BEFORE_READ, error = false))
-                    onDemoAudit(item.sku, "cancel", "stopped", 0)
+                // One task. If another read is still open, this request does not replace it.
+                val id = workspaceModel.beginApproval("Allow this lookup?", item.name)
+                if (id == null) {
+                    showCatalogBusy(session, item)
+                    return@launch
                 }
-                throw cancelled
+                val handle = LiveWorkspace(id, job)
+                liveWorkspace.set(handle)
+                var reading = false
+                var started = 0L
+                try {
+                    // Real form: Allow submits it, Cancel submits null. Neither starts the read by itself.
+                    val allowed = prompt(consentSurface(item))
+                    if (allowed == null) {
+                        workspaceModel.declineConsent(id)
+                        add(session, CanvasItem.Notice(CONSENT_DECLINED, error = false))
+                        onDemoAudit(item.sku, "cancel", "declined", 0)
+                        return@launch
+                    }
+                    ensureActive()
+                    if (!workspaceModel.markRunning(id, LOOKUP_PROGRESS, item.name)) {
+                        // Still waiting on this id: don't leave consent open with nobody reading.
+                        if (workspaceModel.stopBeforeRead(id)) {
+                            add(session, CanvasItem.Notice(STOPPED_BEFORE_READ, error = false))
+                            onDemoAudit(item.sku, "cancel", "stopped", 0)
+                        }
+                        return@launch
+                    }
+                    reading = true
+                    busyFor(session, Busy.Acting(LOOKUP_PROGRESS))
+                    add(session, CanvasItem.Card(progressSurface(id, item)))
+                    onDemoWorking(item.name, id)
+                    started = elapsedNow()
+                    val shown = try {
+                        val result = withContext(Dispatchers.IO) { demoLookup(item.sku) }
+                        ensureActive()
+                        presentCatalog(result, item.name, retrievedNow())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        android.util.Log.w("MorphyCatalog", "lookup failed: ${failure.javaClass.simpleName}")
+                        presentCatalog(CatalogReading(CatalogCodes.UNAVAILABLE, "", ""), item.name, retrievedNow())
+                    }
+                    ensureActive()
+                    // A stop that already won the fence must not be overwritten with a success card.
+                    if (!workspaceModel.finishCatalog(id, shown)) return@launch
+                    replaceItem(session, id, CanvasItem.Card(resultSurface(id, item.sku, shown)))
+                    onDemoAudit(item.sku, "allow", shown.audit, elapsedNow() - started)
+                    if (!shown.title.isBlank()) speak?.invoke(shown.title)
+                } catch (cancelled: CancellationException) {
+                    val recorded = if (reading) workspaceModel.stopWhileReading(id, item.name)
+                    else workspaceModel.stopBeforeRead(id)
+                    if (recorded) {
+                        if (reading) {
+                            val shown = stoppedCatalog(item.name)
+                            replaceItem(session, id, CanvasItem.Card(resultSurface(id, item.sku, shown)))
+                            val elapsed = if (started == 0L) 0 else elapsedNow() - started
+                            onDemoAudit(item.sku, "allow", "stopped", elapsed)
+                        } else {
+                            add(session, CanvasItem.Notice(STOPPED_BEFORE_READ, error = false))
+                            onDemoAudit(item.sku, "cancel", "stopped", 0)
+                        }
+                    }
+                    throw cancelled
+                } catch (failure: Exception) {
+                    // The job is about to die. Close this id so Stop and the shade are not left on a task with no reader.
+                    if (reading) {
+                        val elapsed = if (started == 0L) 0 else elapsedNow() - started
+                        if (workspaceModel.fail(id, "The lookup didn't finish", "I don't have a deadline. Nothing was opened on your screen.")) {
+                            add(session, CanvasItem.Notice("The lookup didn't finish. I don't have a deadline.", error = true))
+                            onDemoAudit(item.sku, "allow", "failed", elapsed)
+                        }
+                    } else if (workspaceModel.stopBeforeRead(id)) {
+                        add(session, CanvasItem.Notice(STOPPED_BEFORE_READ, error = false))
+                        onDemoAudit(item.sku, "cancel", "stopped", 0)
+                    }
+                    throw failure
+                } finally {
+                    if (liveWorkspace.compareAndSet(handle, null)) onDemoWorking(null, id)
+                }
             } finally {
-                if (progressId != null && catalogRead?.first == progressId) {
-                    catalogRead = null
-                    onDemoWorking(null, progressId)
-                }
                 if (session.turn === job) {
                     busyFor(session, Busy.Idle)
                     val backgroundId = session.conversationId
@@ -399,6 +471,12 @@ class AgentRuntime(
                 }
             }
         }
+    }
+
+    private fun showCatalogBusy(session: Session, item: DemoItem) {
+        val shown = presentCatalog(CatalogReading(CatalogCodes.BUSY, "", ""), item.name, "")
+        add(session, CanvasItem.Notice("${shown.title} ${shown.note}", error = false))
+        onDemoAudit(item.sku, "cancel", "busy", 0)
     }
 
     private fun replaceItem(session: Session, key: String, item: CanvasItem) {
@@ -498,9 +576,16 @@ class AgentRuntime(
     }
 
     suspend fun reset() {
+        val job = foreground.turn
+        val handle = liveWorkspace.get()?.takeIf { it.job === job }
         foreground.turn?.cancel()
         _busy.value = Busy.Idle
         pendingDemo = null
+        job?.join()
+        if (handle != null) workspaceModel.idle(handle.id)
         foreground.agent.reset()
     }
 }
+
+/** The job that owns the open workspace id. Stop compares this id before it cancels. */
+private class LiveWorkspace(val id: String, val job: Job)
