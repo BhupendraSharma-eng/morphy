@@ -49,11 +49,22 @@ fun interface Gatekeeper {
     suspend fun approve(spec: ToolSpec, args: JsonObject): JsonObject?
 }
 
+/** Standard values for [ToolOutcome.messageStatus] populated by messaging tools. */
+object MessageStatus {
+    const val SUBMITTED = "submitted"
+    const val SENT = "sent"
+    const val DELIVERED = "delivered"
+    const val UNKNOWN = "unknown"
+    const val BLOCKED = "blocked"
+}
+
 data class ToolOutcome(
     /** Text fed back to the model. */
     val result: String,
     /** Optional surface shown to the user immediately. */
     val surface: Surface? = null,
+    /** Optional messaging delivery/attempt state: "submitted", "sent", "unknown", "blocked". */
+    val messageStatus: String? = null,
 )
 
 interface Tool {
