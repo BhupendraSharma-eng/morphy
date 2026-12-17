@@ -79,6 +79,13 @@ class AppGraph(val app: Application) {
     val local = LocalIntents(catalog, tools)
     val search = UniversalSearch(app, catalog)
     val canvas = CanvasRepo(app, scope)
+    val drafts by lazy {
+        bhupendra.morphy.ui.continuity.LiveDrafts(
+            bhupendra.morphy.ui.continuity.peekConversationId(app)
+                ?: bhupendra.morphy.core.continuity.UNSAVED_CONVERSATION
+        )
+    }
+    val scoutHost by lazy { bhupendra.morphy.scout.MorphyScoutBridgeHost(this) }
     /** Widgets + pinned cards (the Spaces page). */
     val spaces = bhupendra.morphy.data.Spaces(app, scope)
     /** Spaces → Later: notifications moved out of the way, not lost. */

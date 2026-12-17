@@ -76,7 +76,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     val entered: MutableSet<String> = HashSet<String>().apply { graph.canvas.items.forEach { add(it.key) } }
     var mood by mutableStateOf<AgentMood>(AgentMood.Idle)
         private set
-    private val drafts = LiveDrafts(peekConversationId(app) ?: bhupendra.morphy.core.continuity.UNSAVED_CONVERSATION)
+    private val drafts get() = graph.drafts
     /**
      * Composer text. Home parks the exact draft for this conversation and shows an empty field;
      * [reopenParkedThread] or resuming that conversation puts it back and does not send it.

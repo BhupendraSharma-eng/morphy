@@ -436,7 +436,7 @@ fun HomeScreen(
  * back into view) render settled — otherwise LazyColumn would replay the pop-in every time a card re-enters.
  */
 @Composable
-private fun Entrance(key: String, seen: MutableSet<String>, content: @Composable () -> Unit) {
+internal fun Entrance(key: String, seen: MutableSet<String>, content: @Composable () -> Unit) {
     val p = remember { Animatable(if (seen.add(key)) 0f else 1f) }
     LaunchedEffect(Unit) { if (p.value < 1f) p.animateTo(1f, spring(dampingRatio = 0.62f, stiffness = 320f)) }
     Box(Modifier.graphicsLayer {
@@ -450,7 +450,7 @@ private fun Entrance(key: String, seen: MutableSet<String>, content: @Composable
 
 /** Fling a card sideways to dismiss it. */
 @Composable
-private fun Dismissible(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+internal fun Dismissible(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     val offset = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
@@ -479,7 +479,7 @@ private fun Dismissible(onDismiss: () -> Unit, content: @Composable () -> Unit) 
 }
 
 @Composable
-private fun CanvasItemView(item: CanvasItem, vm: HomeViewModel, themed: Boolean) {
+internal fun CanvasItemView(item: CanvasItem, vm: HomeViewModel, themed: Boolean) {
     val scheme = MaterialTheme.colorScheme
     when (item) {
         is CanvasItem.UserEcho -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -535,7 +535,7 @@ private fun CanvasItemView(item: CanvasItem, vm: HomeViewModel, themed: Boolean)
 
 /** Someone needs you right now. Pulses until acknowledged. */
 @Composable
-private fun EmergencyBanner(e: Emergency) {
+internal fun EmergencyBanner(e: Emergency) {
     val scheme = MaterialTheme.colorScheme
     val context = androidx.compose.ui.platform.LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -620,7 +620,7 @@ private fun Header(onOpenSettings: () -> Unit, onClear: () -> Unit, showClear: B
 }
 
 @Composable
-private fun IntentBar(
+internal fun IntentBar(
     vm: HomeViewModel,
     barText: String,
     onLauncher: Boolean,
@@ -748,7 +748,7 @@ private fun IntentBar(
 private const val HOME_PAGE = 1
 
 /** "Keep track of this" for finished cards and replies (questions still waiting for an answer aren't keepable). */
-private fun pinAction(item: bhupendra.morphy.data.CanvasItem, vm: HomeViewModel, context: android.content.Context): (() -> Unit)? {
+internal fun pinAction(item: bhupendra.morphy.data.CanvasItem, vm: HomeViewModel, context: android.content.Context): (() -> Unit)? {
     val keepable = when (item) {
         is bhupendra.morphy.data.CanvasItem.Card -> item.surface.form == null
         is bhupendra.morphy.data.CanvasItem.Reply -> !item.streaming

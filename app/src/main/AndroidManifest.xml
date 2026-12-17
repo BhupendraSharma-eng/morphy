@@ -39,6 +39,8 @@
         </intent>
         <!-- Explicit catalog pilot. Visible whether the host is a user install or a system image. -->
         <package android:name="org.morphy.host" />
+        <package android:name="com.android.launcher3" />
+        <package android:name="org.lineageos.trebuchet" />
     </queries>
 
     <application
@@ -54,6 +56,10 @@
         <!-- Reviewed host SHA-256 certificates, comma-separated. Empty disables the catalog pilot. -->
         <meta-data
             android:name="bhupendra.morphy.pilot.HOST_SIGNER_SHA256"
+            android:value="" />
+        <!-- Optional non-system Launcher3 SHA-256 signer digests, comma-separated. -->
+        <meta-data
+            android:name="bhupendra.morphy.pilot.LAUNCHER_SIGNER_SHA256"
             android:value="" />
 
         <activity
@@ -78,6 +84,29 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Explicit non-Home conversation / voice / settings handoff for Scout Launcher3. -->
+        <activity
+            android:name=".scout.MorphyConversationActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity="bhupendra.morphy.conversation"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density">
+            <intent-filter>
+                <action android:name="bhupendra.morphy.action.OPEN_CONVERSATION" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".scout.MorphyLauncherBridgeService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="bhupendra.morphy.action.LAUNCHER_BRIDGE" />
+            </intent-filter>
+        </service>
 
         <service
             android:name=".device.NotificationFeedService"
