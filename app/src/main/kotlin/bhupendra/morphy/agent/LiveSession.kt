@@ -468,7 +468,14 @@ class LiveSession(private val graph: AppGraph) {
                 g.connect(system(), tools, emptySet(), voice, resume).collect { ev ->
                     if (!gate.acceptCallback(gen)) return@collect
                     when (ev) {
-                        is LiveEvent.Ready -> { failures = 0; if (_state.value == State.Connecting) { _state.value = State.Listening; _caption.value = "I'm listening" } }
+                        is LiveEvent.Ready -> {
+                            android.util.Log.i("MorphyLive", "session ready")
+                            failures = 0
+                            if (_state.value == State.Connecting) {
+                                _state.value = State.Listening
+                                _caption.value = "I'm listening"
+                            }
+                        }
                         is LiveEvent.Audio -> {
                             if (playbackHeld) return@collect
                             heardAt?.let { replyLatency = System.currentTimeMillis() - it; heardAt = null }
@@ -504,7 +511,17 @@ class LiveSession(private val graph: AppGraph) {
                         }
                         is LiveEvent.Resumption -> locked { if (gate.acceptCallback(gen)) handle = ev.handle }
                         is LiveEvent.GoingAway -> Unit
-                        is LiveEvent.Closed -> closedError = ev.error
+                        is LiveEvent.Closed -> {
+                            // Never log provider text, audio, credentials or request URLs.
+                            android.util.Log.w("MorphyLive", "connection closed code=${ev.code} state=${_state.value}")
+                            closedError = when (ev.code) {
+                                401, 403 -> "access denied"
+                                429 -> "usage limit reached"
+                                1007, 1008 -> "session setup rejected, code ${ev.code}"
+                                -1 -> "network unavailable"
+                                else -> "code ${ev.code}"
+                            }
+                        }
                     }
                 }
                 if (!gate.isOpen(gen)) break
@@ -518,6 +535,7 @@ class LiveSession(private val graph: AppGraph) {
                     }
                     break
                 }
+                _state.value = State.Connecting
                 _caption.value = "Reconnecting…"
                 delay(600L * failures)
             }
@@ -829,7 +847,7 @@ class LiveSession(private val graph: AppGraph) {
                 AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 6400),
             )
             if (rec.state != AudioRecord.STATE_INITIALIZED || !gate.isOpen(gen)) {
-                if (gate.isOpen(gen)) stop()
+                if (gate.isOpen(gen)) stop("Hands-free could not initialize the microphone.")
                 return
             }
             synchronized(recorderLock) {
