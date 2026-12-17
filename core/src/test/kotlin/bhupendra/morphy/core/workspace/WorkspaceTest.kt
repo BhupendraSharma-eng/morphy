@@ -141,7 +141,16 @@ class WorkspaceTest {
             assertTrue("$status", ws.finishCatalog(id, shown))
             assertEquals("$status", WorkspacePhase.FAILED, ws.state.value.phase)
             assertFalse("$status ${ws.state.value.title}", ws.state.value.title.startsWith("Return by"))
-            assertFalse(ws.succeed(id, "Return by 2 January", "no"))
+            assertFalse("$status ${ws.state.value.detail}", ws.state.value.detail.contains("January"))
+            val late = presentCatalog(
+                CatalogReading(CatalogCodes.OK, "Wool socks", "2 January"),
+                "Wool socks",
+                "now",
+            )
+            assertFalse("$status", ws.finishCatalog(id, late))
+            assertFalse("$status", ws.succeed(id, "Return by 2 January", "no"))
+            assertEquals("$status", WorkspacePhase.FAILED, ws.state.value.phase)
+            assertFalse("$status", ws.state.value.title.contains("January"))
         }
     }
 
@@ -182,7 +191,86 @@ class WorkspaceTest {
         assertFalse(ws.state.value.title.contains("May"))
     }
 
-    @Test fun `idle clears only the named task`() {
+    @Test fun `process loss is not a deadline and a late result cannot replace it`() {
+        val open = workspace()
+        val consent = checkNotNull(open.beginApproval("Allow this lookup?", "Wool socks"))
+        assertTrue(open.loseProcess(consent))
+        assertEquals(WorkspacePhase.CANCELLED, open.state.value.phase)
+        assertEquals(STOPPED_BEFORE_READ, open.state.value.detail)
+        assertFalse(open.state.value.detail.contains("Return by"))
+        val verified = presentCatalog(
+            CatalogReading(CatalogCodes.OK, "Wool socks", "2 January"),
+            "Wool socks",
+            "now",
+        )
+        assertFalse(open.finishCatalog(consent, verified))
+        assertFalse(open.loseProcess(consent))
+        assertEquals(WorkspacePhase.CANCELLED, open.state.value.phase)
+
+        val running = workspace()
+        val id = checkNotNull(running.beginApproval("Allow this lookup?", "Scout mug"))
+        assertTrue(running.markRunning(id, "Looking up your return window", "Scout mug"))
+        assertTrue(running.loseProcess(id))
+        assertEquals(WorkspacePhase.FAILED, running.state.value.phase)
+        assertEquals("The lookup didn't finish", running.state.value.title)
+        assertFalse(running.state.value.title.contains("January"))
+        assertFalse(running.state.value.detail.contains("January"))
+        assertFalse(running.finishCatalog(id, verified))
+        assertFalse(running.succeed(id, verified.title, verified.note))
+        assertEquals(WorkspacePhase.FAILED, running.state.value.phase)
+
+        val done = workspace()
+        val finished = checkNotNull(done.beginApproval("Allow this lookup?", "Wool socks"))
+        assertTrue(done.markRunning(finished, "Looking up your return window", "Wool socks"))
+        assertTrue(done.finishCatalog(finished, verified))
+        assertFalse(done.loseProcess(finished))
+        assertEquals(WorkspacePhase.SUCCEEDED, done.state.value.phase)
+        assertEquals(verified.title, done.state.value.title)
+        assertFalse(done.loseProcess("other"))
+    }
+
+    @Test fun `process loss and a verified result cannot both commit`() {
+        val ws = workspace()
+        val id = checkNotNull(ws.beginApproval("Allow this lookup?", "Wool socks"))
+        assertTrue(ws.markRunning(id, "Looking up your return window", "Wool socks"))
+        val verified = presentCatalog(
+            CatalogReading(CatalogCodes.OK, "Wool socks", "2 January"),
+            "Wool socks",
+            "now",
+        )
+        val ready = CountDownLatch(1)
+        val done = CountDownLatch(2)
+        val commits = AtomicInteger()
+        Thread {
+            ready.await()
+            if (ws.finishCatalog(id, verified)) commits.incrementAndGet()
+            done.countDown()
+        }.start()
+        Thread {
+            ready.await()
+            if (ws.loseProcess(id)) commits.incrementAndGet()
+            done.countDown()
+        }.start()
+        ready.countDown()
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        assertEquals(1, commits.get())
+        assertTrue(ws.state.value.phase == WorkspacePhase.SUCCEEDED || ws.state.value.phase == WorkspacePhase.FAILED)
+        if (ws.state.value.phase == WorkspacePhase.FAILED) {
+            assertFalse(ws.state.value.title.contains("January"))
+            assertFalse(ws.state.value.detail.contains("January"))
+        }
+    }
+
+    @Test fun `idle clears only a finished task`() {
+        val open = workspace()
+        val running = checkNotNull(open.beginApproval("Allow this lookup?", "Wool socks"))
+        assertFalse(open.idle(running))
+        assertEquals(WorkspacePhase.APPROVAL, open.state.value.phase)
+        assertTrue(open.markRunning(running, "Looking up your return window", "Wool socks"))
+        assertFalse(open.idle(running))
+        assertEquals(WorkspacePhase.RUNNING, open.state.value.phase)
+        assertEquals(running, open.state.value.id)
+
         val ws = workspace()
         val id = checkNotNull(ws.beginApproval("Allow this lookup?", "Wool socks"))
         assertTrue(ws.declineConsent(id))

@@ -3,6 +3,7 @@ package bhupendra.morphy.agent
 import bhupendra.morphy.core.agent.Agent
 import bhupendra.morphy.core.agent.AgentEvent
 import bhupendra.morphy.core.agent.PriorityLane
+import bhupendra.morphy.core.catalog.CATALOG_DEADLINE_MS
 import bhupendra.morphy.core.catalog.CONSENT_DECLINED
 import bhupendra.morphy.core.catalog.CatalogCodes
 import bhupendra.morphy.core.catalog.CatalogReading
@@ -45,6 +46,7 @@ import kotlinx.coroutines.flow.StateFlow
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -121,8 +123,6 @@ class AgentRuntime(
     var demoLookup: suspend (String) -> CatalogReading = { CatalogReading(CatalogCodes.UNAVAILABLE, "", "") }
     /** Redacted access record: sku, consent, outcome token, duration. Never a return date. */
     var onDemoAudit: (sku: String, consent: String, outcome: String, durationMs: Long) -> Unit = { _, _, _, _ -> }
-    /** Item name while the host call is in flight, or null when it isn't. Notifications follow [workspace]. */
-    var onDemoWorking: (String?, String) -> Unit = { _, _ -> }
 
     private val elapsedNow = { android.os.SystemClock.elapsedRealtime() }
     private val workspaceModel = Workspace(clock = elapsedNow)
@@ -134,17 +134,21 @@ class AgentRuntime(
     private val liveWorkspace = AtomicReference<LiveWorkspace?>(null)
 
     /**
-     * Stop the open task with this id. A blank id, a finished task, or a Stop left over from an earlier
+     * Stop the open task with this id. The phase closes before the job does, so a late host row
+     * cannot become success. A blank id, a finished task, or a Stop left over from an earlier
      * task does nothing, including when a newer task is already open.
      */
     fun cancelWorkspace(id: String) {
         if (id.isEmpty()) return
-        val current = liveWorkspace.get() ?: return
-        if (current.id != id) return
-        val phase = workspaceModel.state.value.phase
-        if (workspaceModel.state.value.id != id) return
-        if (phase != WorkspacePhase.APPROVAL && phase != WorkspacePhase.RUNNING) return
-        current.job.cancel()
+        val state = workspaceModel.state.value
+        if (state.id != id) return
+        val closed = when (state.phase) {
+            WorkspacePhase.APPROVAL -> workspaceModel.stopBeforeRead(id)
+            WorkspacePhase.RUNNING -> workspaceModel.stopWhileReading(id, state.detail)
+            else -> false
+        }
+        if (!closed) return
+        liveWorkspace.get()?.takeIf { it.id == id }?.job?.cancel()
     }
 
     /** Same fence as [cancelWorkspace]. A missing id does not stop whatever is open. */
@@ -389,33 +393,79 @@ class AgentRuntime(
                 liveWorkspace.set(handle)
                 var reading = false
                 var started = 0L
+                var posted = false
+                // One terminal card or notice. Stop may already have closed the phase; this still paints it once.
+                fun showMiss() {
+                    if (posted) return
+                    val state = workspaceModel.state.value
+                    if (state.id != id) return
+                    when (state.phase) {
+                        WorkspacePhase.CANCELLED -> {
+                            if (state.detail == CONSENT_DECLINED) return
+                            posted = true
+                            if (reading) {
+                                val stopped = stoppedCatalog(item.name)
+                                replaceItem(session, id, CanvasItem.Card(resultSurface(id, item.sku, stopped)))
+                                val elapsed = if (started == 0L) 0 else elapsedNow() - started
+                                onDemoAudit(item.sku, "allow", "stopped", elapsed)
+                            } else {
+                                add(session, CanvasItem.Notice(STOPPED_BEFORE_READ, error = false))
+                                onDemoAudit(item.sku, "cancel", "stopped", 0)
+                            }
+                        }
+                        WorkspacePhase.FAILED -> {
+                            posted = true
+                            val elapsed = if (started == 0L) 0 else elapsedNow() - started
+                            val notice = CanvasItem.Notice(
+                                "The lookup didn't finish. I don't have a deadline.",
+                                error = true,
+                                key = id,
+                            )
+                            if (reading) replaceItem(session, id, notice) else add(session, notice)
+                            onDemoAudit(item.sku, "allow", "failed", elapsed)
+                        }
+                        else -> Unit
+                    }
+                }
                 try {
                     // Real form: Allow submits it, Cancel submits null. Neither starts the read by itself.
                     val allowed = prompt(consentSurface(item))
+                    val consent = workspaceModel.state.value
+                    if (consent.id != id || consent.phase != WorkspacePhase.APPROVAL) {
+                        showMiss()
+                        return@launch
+                    }
                     if (allowed == null) {
-                        workspaceModel.declineConsent(id)
-                        add(session, CanvasItem.Notice(CONSENT_DECLINED, error = false))
-                        onDemoAudit(item.sku, "cancel", "declined", 0)
+                        if (workspaceModel.declineConsent(id)) {
+                            add(session, CanvasItem.Notice(CONSENT_DECLINED, error = false))
+                            onDemoAudit(item.sku, "cancel", "declined", 0)
+                        } else {
+                            showMiss()
+                        }
                         return@launch
                     }
                     ensureActive()
                     if (!workspaceModel.markRunning(id, LOOKUP_PROGRESS, item.name)) {
-                        // Still waiting on this id: don't leave consent open with nobody reading.
-                        if (workspaceModel.stopBeforeRead(id)) {
-                            add(session, CanvasItem.Notice(STOPPED_BEFORE_READ, error = false))
-                            onDemoAudit(item.sku, "cancel", "stopped", 0)
+                        if (workspaceModel.state.value.id == id && workspaceModel.state.value.phase == WorkspacePhase.APPROVAL) {
+                            workspaceModel.stopBeforeRead(id)
                         }
+                        showMiss()
                         return@launch
                     }
                     reading = true
+                    ensureActive()
                     busyFor(session, Busy.Acting(LOOKUP_PROGRESS))
                     add(session, CanvasItem.Card(progressSurface(id, item)))
-                    onDemoWorking(item.name, id)
                     started = elapsedNow()
                     val shown = try {
-                        val result = withContext(Dispatchers.IO) { demoLookup(item.sku) }
-                        ensureActive()
-                        presentCatalog(result, item.name, retrievedNow())
+                        val result = withTimeoutOrNull(CATALOG_DEADLINE_MS) {
+                            withContext(Dispatchers.IO) { demoLookup(item.sku) }
+                        }
+                        if (result == null) {
+                            presentCatalog(CatalogReading(CatalogCodes.TIMEOUT, "", ""), item.name, retrievedNow())
+                        } else {
+                            presentCatalog(result, item.name, retrievedNow())
+                        }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
@@ -423,41 +473,38 @@ class AgentRuntime(
                         presentCatalog(CatalogReading(CatalogCodes.UNAVAILABLE, "", ""), item.name, retrievedNow())
                     }
                     ensureActive()
-                    // A stop that already won the fence must not be overwritten with a success card.
-                    if (!workspaceModel.finishCatalog(id, shown)) return@launch
+                    // A stop, timeout, or process loss that already won must not be painted as a deadline.
+                    if (!workspaceModel.finishCatalog(id, shown)) {
+                        showMiss()
+                        return@launch
+                    }
                     replaceItem(session, id, CanvasItem.Card(resultSurface(id, item.sku, shown)))
+                    posted = true
                     onDemoAudit(item.sku, "allow", shown.audit, elapsedNow() - started)
                     if (!shown.title.isBlank()) speak?.invoke(shown.title)
                 } catch (cancelled: CancellationException) {
-                    val recorded = if (reading) workspaceModel.stopWhileReading(id, item.name)
-                    else workspaceModel.stopBeforeRead(id)
-                    if (recorded) {
-                        if (reading) {
-                            val shown = stoppedCatalog(item.name)
-                            replaceItem(session, id, CanvasItem.Card(resultSurface(id, item.sku, shown)))
-                            val elapsed = if (started == 0L) 0 else elapsedNow() - started
-                            onDemoAudit(item.sku, "allow", "stopped", elapsed)
-                        } else {
-                            add(session, CanvasItem.Notice(STOPPED_BEFORE_READ, error = false))
-                            onDemoAudit(item.sku, "cancel", "stopped", 0)
-                        }
-                    }
+                    val state = workspaceModel.state.value
+                    if (state.id == id && state.phase == WorkspacePhase.APPROVAL) workspaceModel.stopBeforeRead(id)
+                    else if (state.id == id && state.phase == WorkspacePhase.RUNNING) workspaceModel.stopWhileReading(id, item.name)
+                    showMiss()
                     throw cancelled
                 } catch (failure: Exception) {
                     // The job is about to die. Close this id so Stop and the shade are not left on a task with no reader.
-                    if (reading) {
-                        val elapsed = if (started == 0L) 0 else elapsedNow() - started
-                        if (workspaceModel.fail(id, "The lookup didn't finish", "I don't have a deadline. Nothing was opened on your screen.")) {
-                            add(session, CanvasItem.Notice("The lookup didn't finish. I don't have a deadline.", error = true))
-                            onDemoAudit(item.sku, "allow", "failed", elapsed)
-                        }
-                    } else if (workspaceModel.stopBeforeRead(id)) {
-                        add(session, CanvasItem.Notice(STOPPED_BEFORE_READ, error = false))
-                        onDemoAudit(item.sku, "cancel", "stopped", 0)
+                    val state = workspaceModel.state.value
+                    if (reading && state.id == id && state.phase == WorkspacePhase.RUNNING) {
+                        workspaceModel.fail(id, "The lookup didn't finish", "I don't have a deadline. Nothing was opened on your screen.")
+                    } else if (state.id == id && state.phase == WorkspacePhase.APPROVAL) {
+                        workspaceModel.stopBeforeRead(id)
                     }
+                    showMiss()
                     throw failure
                 } finally {
-                    if (liveWorkspace.compareAndSet(handle, null)) onDemoWorking(null, id)
+                    val state = workspaceModel.state.value
+                    if (state.id == id && (state.phase == WorkspacePhase.APPROVAL || state.phase == WorkspacePhase.RUNNING)) {
+                        workspaceModel.loseProcess(id)
+                        showMiss()
+                    }
+                    liveWorkspace.compareAndSet(handle, null)
                 }
             } finally {
                 if (session.turn === job) {

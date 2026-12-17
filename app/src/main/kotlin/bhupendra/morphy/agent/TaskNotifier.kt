@@ -75,9 +75,14 @@ class TaskNotifier(private val context: Context) {
             builder.addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "Stop", stop).build())
         }
         runCatching { nm.notify(TAG_CATALOG, 1, builder.build()) }
+            .onFailure { android.util.Log.w("MorphyCatalog", "catalog notification failed: ${it.javaClass.simpleName}") }
     }
 
-    fun clearReturnLookup() = nm.cancel(TAG_CATALOG, 1)
+    // Only the workspace collector owns removal, including its initial idle state.
+    fun clearReturnLookup() {
+        runCatching { nm.cancel(TAG_CATALOG, 1) }
+            .onFailure { android.util.Log.w("MorphyCatalog", "catalog clear failed: ${it.javaClass.simpleName}") }
+    }
 
     /** The evening nudge about the Later shelf: silent, low importance, one at a time. Opens Spaces. */
     fun laterReminder(count: Int) {

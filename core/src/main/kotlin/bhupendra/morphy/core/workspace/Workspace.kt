@@ -86,8 +86,9 @@ fun catalogTerminal(shown: CatalogPresentation): WorkspacePhase = when {
 }
 
 /**
- * Single open task. Transitions are compare-and-set on [id], so a stale Stop or a late result
- * cannot change whichever task is current, and two opens cannot both win.
+ * Single open task. Transitions are compare-and-set on [id], so a stale Stop, a late result,
+ * a timeout, binder loss, or process loss cannot change whichever task is current, and two
+ * opens cannot both win. A terminal phase never becomes [WorkspacePhase.SUCCEEDED] afterwards.
  *
  * [clock] must be Android elapsedRealtime (or a test double). [ids] mints the task id.
  */
@@ -132,9 +133,33 @@ class Workspace(
             it.copy(phase = WorkspacePhase.CANCELLED, title = title, detail = detail)
         }
 
-    /** Drop this task back to idle after it has left the screen, without touching a newer one. */
+    /**
+     * Drop a finished task after it has left the screen, without touching a newer one.
+     * An open consent or read stays up: clearing it here would let a late result land with no task.
+     */
     fun idle(id: String): Boolean =
-        transition(id, WorkspacePhase.entries.toSet()) { WorkspaceState() }
+        transition(id, setOf(WorkspacePhase.SUCCEEDED, WorkspacePhase.FAILED, WorkspacePhase.CANCELLED)) {
+            WorkspaceState()
+        }
+
+    /**
+     * The process or the job that owned this id is gone.
+     * Consent that never started a read is a stop. A read with no row is a failure, not a deadline.
+     * A finished task is left as it is.
+     */
+    fun loseProcess(id: String): Boolean {
+        val cur = _state.value
+        if (cur.id != id) return false
+        return when (cur.phase) {
+            WorkspacePhase.APPROVAL -> stopBeforeRead(id)
+            WorkspacePhase.RUNNING -> fail(
+                id,
+                "The lookup didn't finish",
+                "I don't have a deadline. Nothing was opened on your screen.",
+            )
+            else -> false
+        }
+    }
 
     fun declineConsent(id: String): Boolean = cancel(id, "Cancelled", CONSENT_DECLINED)
 

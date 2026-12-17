@@ -168,20 +168,29 @@ private class AndroidPilotSession(
     private val gate = Any()
     private val closed = AtomicBoolean(false)
     private val linked = AtomicBoolean(false)
+    private val inactive = AtomicBoolean(false)
+    private val callbackSent = AtomicBoolean(false)
     private var onDeath: (() -> Unit)? = null
     private var dead = false
     private var delivered = false
     private val recipient = IBinder.DeathRecipient { markDead() }
 
-    override fun version(): Int = pilot.version()
+    override fun version(): Int {
+        if (inactive.get()) throw RemoteException("catalog pilot unavailable")
+        return pilot.version()
+    }
 
     override fun lookup(
         requestId: String,
         sku: String,
         onFinished: (requestId: String, status: Int, item: String, returnBy: String) -> Unit,
     ): Int {
+        if (inactive.get()) throw RemoteException("catalog pilot unavailable")
         val callback = object : ICatalogCallback.Stub() {
             override fun finished(requestId: String?, status: Int, item: String?, returnBy: String?) {
+                // One callback. Cancel, death, and close seal this first, so a late row is not a result.
+                if (!callbackSent.compareAndSet(false, true)) return
+                if (inactive.get()) return
                 onFinished(requestId.orEmpty(), status, item.orEmpty(), returnBy.orEmpty())
             }
         }
@@ -189,6 +198,7 @@ private class AndroidPilotSession(
     }
 
     override fun cancel(requestId: String) {
+        inactive.set(true)
         dispatch {
             try {
                 pilot.cancel(requestId)
@@ -231,6 +241,7 @@ private class AndroidPilotSession(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        inactive.set(true)
         dispatch {
             unlinkDeath()
             try {
@@ -241,6 +252,7 @@ private class AndroidPilotSession(
     }
 
     fun markDead() {
+        inactive.set(true)
         val listener = synchronized(gate) {
             dead = true
             if (delivered) return

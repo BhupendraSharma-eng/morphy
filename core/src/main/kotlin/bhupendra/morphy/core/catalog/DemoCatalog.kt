@@ -71,6 +71,9 @@ sealed interface DemoDecision {
 data class DemoTurn(val decision: DemoDecision, val pending: List<DemoItem>?)
 
 const val LOOKUP_PROGRESS = "Looking up your return window"
+
+/** Bound for one host read. A row that arrives after this is not a deadline. */
+const val CATALOG_DEADLINE_MS = 15_000L
 const val LOCAL_SOURCE = "Retrieved locally from the offline catalog in Morphy display fixture."
 const val SCREEN_LEFT_ALONE = "Nothing was opened on your screen."
 const val CONSENT_DECLINED = "Cancelled. I didn't read the catalog. $SCREEN_LEFT_ALONE"

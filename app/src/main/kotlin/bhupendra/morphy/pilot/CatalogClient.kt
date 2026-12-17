@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import bhupendra.morphy.core.catalog.CATALOG_DEADLINE_MS
 import org.morphy.host.ICatalogPilot
 
 /**
@@ -51,7 +52,7 @@ class CatalogClient constructor(
         approvedSigners = approvedSignerSha256?.let(::parseSignerAllowlist)
             ?: allowlistFromManifest(context.applicationContext),
         requestIds = { UUID.randomUUID().toString() },
-        timeoutMs = DEFAULT_TIMEOUT_MS,
+        timeoutMs = CATALOG_DEADLINE_MS,
         binderDispatcher = Dispatchers.IO,
     )
 
@@ -103,26 +104,67 @@ class CatalogClient constructor(
     private suspend fun awaitCallback(session: PilotSession, requestId: String, sku: String): CatalogResult =
         suspendCancellableCoroutine { cont ->
             val once = AtomicBoolean(false)
-            fun finish(result: CatalogResult) {
+            val dead = AtomicBoolean(false)
+            val lock = Any()
+            // Null until lookup() returns. A callback that arrives during the call is held, not committed:
+            // a synchronous refusal must beat an in-call success, and a dead binder must beat a late row.
+            var accepted: Int? = null
+            var queued: CatalogResult? = null
+
+            fun commit(result: CatalogResult) {
                 if (!once.compareAndSet(false, true)) return
+                // Already cancelled: do not resume with a row. The host still needs cancel if nobody sent it.
+                if (!cont.isActive) {
+                    cancelQuietly(session, requestId)
+                    return
+                }
                 cont.resume(result) { _, _, _ -> cancelQuietly(session, requestId) }
             }
+
             cont.invokeOnCancellation {
                 if (once.compareAndSet(false, true)) cancelQuietly(session, requestId)
             }
+
+            fun onCallback(id: String, status: Int, item: String, returnBy: String) {
+                if (id != requestId || dead.get()) return
+                val row = validateCallback(status, item, returnBy)
+                    ?: CatalogResult(ICatalogPilot.INVALID, "", "")
+                val publish = synchronized(lock) {
+                    if (dead.get()) return@synchronized false
+                    when (accepted) {
+                        null -> {
+                            if (queued == null) queued = row
+                            false
+                        }
+                        ICatalogPilot.OK -> if (queued != null) false else {
+                            queued = row
+                            true
+                        }
+                        else -> false
+                    }
+                }
+                if (publish && !dead.get()) commit(row)
+            }
+
             try {
-                session.linkDeath { finish(unavailable()) }
-                if (!cont.isActive) return@suspendCancellableCoroutine
-                val accepted = session.lookup(requestId, sku) { id, status, item, returnBy ->
-                    if (id != requestId) return@lookup
-                    finish(validateCallback(status, item, returnBy) ?: CatalogResult(ICatalogPilot.INVALID, "", ""))
+                session.linkDeath {
+                    dead.set(true)
+                    commit(unavailable())
                 }
                 if (!cont.isActive) return@suspendCancellableCoroutine
-                if (accepted != ICatalogPilot.OK) finish(CatalogResult(immediateStatus(accepted), "", ""))
+                val status = session.lookup(requestId, sku, ::onCallback)
+                if (!cont.isActive || dead.get()) return@suspendCancellableCoroutine
+                val held = synchronized(lock) {
+                    accepted = status
+                    if (status == ICatalogPilot.OK) queued else null
+                }
+                if (dead.get()) return@suspendCancellableCoroutine
+                if (status != ICatalogPilot.OK) commit(CatalogResult(immediateStatus(status), "", ""))
+                else if (held != null) commit(held)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                finish(unavailable())
+                commit(unavailable())
             }
         }
 
@@ -134,8 +176,4 @@ class CatalogClient constructor(
     }
 
     private fun unavailable(): CatalogResult = CatalogResult(ICatalogPilot.UNAVAILABLE, "", "")
-
-    private companion object {
-        const val DEFAULT_TIMEOUT_MS = 15_000L
-    }
 }

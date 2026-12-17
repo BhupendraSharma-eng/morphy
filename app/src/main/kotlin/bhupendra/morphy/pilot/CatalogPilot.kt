@@ -130,6 +130,26 @@ fun validateCallback(status: Int, item: String, returnBy: String): CatalogResult
     else -> null
 }
 
+/**
+ * First inspection status wins. [seal] drops anything not yet accepted, including a late success
+ * after stop, timeout, or binder death.
+ */
+internal class TerminalGate {
+    private val lock = Any()
+    private var sealed = false
+    private var status: Int? = null
+
+    fun offer(status: Int): Boolean = synchronized(lock) {
+        if (sealed || this.status != null) return false
+        this.status = status
+        true
+    }
+
+    fun seal() = synchronized(lock) { sealed = true }
+
+    fun status(): Int? = synchronized(lock) { status }
+}
+
 /** A synchronous lookup status is a refusal. Success is never taken from this return. */
 fun immediateStatus(status: Int): Int = when (status) {
     ICatalogPilot.DENIED,

@@ -15,6 +15,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -298,12 +299,38 @@ class CatalogClientTest {
         val started = System.nanoTime()
         session.die()
         val result = withTimeout(1_000) { pending.await() }
+        session.callback(ICatalogPilot.OK, "Wool socks", "22 December")
         val elapsedMs = (System.nanoTime() - started) / 1_000_000
         assertTrue(elapsedMs < 1_000)
         assertEquals(ICatalogPilot.UNAVAILABLE, result.status)
         assertEquals("", result.item)
         assertEquals("", result.returnBy)
         assertEquals(listOf("close"), session.events)
+    }
+
+    @Test
+    fun synchronousRefusalBeatsAnInCallSuccess() = runBlocking {
+        for (status in listOf(
+            ICatalogPilot.DENIED,
+            ICatalogPilot.BUSY,
+            ICatalogPilot.INVALID,
+            ICatalogPilot.CANCELLED,
+            ICatalogPilot.UNAVAILABLE,
+            ICatalogPilot.NO_DATE,
+            ICatalogPilot.TIMEOUT,
+            42,
+        )) {
+            val session = FakeSession().apply {
+                accept = status
+                reenter = true
+            }
+            val result = client(FakeOpener(session)).lookup("SKU-SOCK-01")
+            val expected = if (status == 42) ICatalogPilot.INVALID else status
+            assertEquals(status.toString(), expected, result.status)
+            assertEquals(status.toString(), "", result.item)
+            assertEquals(status.toString(), "", result.returnBy)
+            assertEquals(status.toString(), listOf("close"), session.events)
+        }
     }
 
     @Test
@@ -318,6 +345,10 @@ class CatalogClientTest {
         assertTrue(elapsedMs < 3_000)
         assertEquals("cancel:${session.capturedId}", session.events[0])
         assertEquals("close", session.events[1])
+        session.callback(ICatalogPilot.OK, "Wool socks", "22 December")
+        assertEquals(ICatalogPilot.TIMEOUT, result.status)
+        assertEquals("", result.item)
+        assertEquals("", result.returnBy)
     }
 
     @Test(timeout = 8_000)
@@ -422,6 +453,23 @@ class CatalogPilotRulesTest {
             sha256Hex(byteArrayOf()),
         )
         assertNull(currentSignerSha256(null))
+    }
+
+    @Test
+    fun aSealedInspectionDropsALateSuccess() {
+        val gate = TerminalGate()
+        assertTrue(gate.offer(ICatalogPilot.UNAVAILABLE))
+        assertFalse(gate.offer(ICatalogPilot.OK))
+        assertEquals(ICatalogPilot.UNAVAILABLE, gate.status())
+        val late = TerminalGate()
+        late.seal()
+        assertFalse(late.offer(ICatalogPilot.OK))
+        assertNull(late.status())
+        val first = TerminalGate()
+        assertTrue(first.offer(ICatalogPilot.OK))
+        first.seal()
+        assertFalse(first.offer(ICatalogPilot.TIMEOUT))
+        assertEquals(ICatalogPilot.OK, first.status())
     }
 
     @Test
