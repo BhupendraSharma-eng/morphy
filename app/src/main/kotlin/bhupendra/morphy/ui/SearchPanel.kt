@@ -43,46 +43,43 @@ import bhupendra.morphy.device.SearchResults
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/**
- * Instant results above the intent bar, laid out for the thumb: the best matches sit at the bottom, nearest the
- * bar — apps as a row right above it (best first), then people, shortcuts and
- * settings stacked upward from most to least likely. What you pick is remembered, so it climbs next time.
- */
+/** Keep the strongest matches directly beneath the search field. */
 @Composable
-fun SearchPanel(results: SearchResults, vm: HomeViewModel, themed: Boolean, onDone: () -> Unit) {
+fun SearchPanel(results: SearchResults, vm: HomeViewModel, themed: Boolean, canOpen: () -> Boolean, onDone: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val habits = vm.graph.catalog.habits
     Surface(shape = RoundedCornerShape(28.dp), color = scheme.surfaceContainerHigh.copy(alpha = 0.97f)) {
-        // Scrolls when results outgrow the space above the keyboard; the input bar never moves. Starts scrolled
-        // to the bottom so the best results (nearest the thumb) are what you see.
         val scroll = rememberScrollState()
-        LaunchedEffect(results.query) { scroll.scrollTo(scroll.maxValue) }
+        LaunchedEffect(results.query) { scroll.scrollTo(0) }
         Column(Modifier.verticalScroll(scroll).padding(vertical = 8.dp)) {
-            results.hits.asReversed().forEach { hit -> HitRow(hit, vm) { habits.recordPick(results.query, hit.key); onDone() } }
             if (results.apps.isNotEmpty()) LazyRow(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 items(results.apps, key = { it.key }) { app ->
                     AppTile(app, vm.graph.catalog, themed, iconSize = 52.dp, modifier = Modifier.animateItem(), onClick = {
+                        if (!canOpen()) return@AppTile
                         habits.recordPick(results.query, vm.graph.catalog.hitKey(app))
                         vm.graph.catalog.launch(app); onDone()
                     })
                 }
+            }
+            results.hits.forEach { hit ->
+                HitRow(hit, vm, canOpen) { habits.recordPick(results.query, hit.key); onDone() }
             }
         }
     }
 }
 
 @Composable
-private fun HitRow(hit: Hit, vm: HomeViewModel, onDone: () -> Unit) {
+private fun HitRow(hit: Hit, vm: HomeViewModel, canOpen: () -> Boolean, onDone: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
     val search = vm.graph.search
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable { haptics.performHapticFeedback(HapticFeedbackType.ContextClick); search.open(hit); onDone() }
+            .clickable { if (!canOpen()) return@clickable; haptics.performHapticFeedback(HapticFeedbackType.ContextClick); search.open(hit); onDone() }
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -102,10 +99,10 @@ private fun HitRow(hit: Hit, vm: HomeViewModel, onDone: () -> Unit) {
             Text(sub, style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant, maxLines = 1)
         }
         if (hit is Hit.Contact && hit.number != null) {
-            FilledTonalIconButton(onClick = { search.call(hit); onDone() }, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(40.dp)) {
+            FilledTonalIconButton(onClick = { if (canOpen()) { search.call(hit); onDone() } }, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(40.dp)) {
                 Icon(Icons.Rounded.Call, "Call")
             }
-            FilledTonalIconButton(onClick = { search.message(hit); onDone() }, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(40.dp)) {
+            FilledTonalIconButton(onClick = { if (canOpen()) { search.message(hit); onDone() } }, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(40.dp)) {
                 Icon(Icons.AutoMirrored.Rounded.Chat, "Message")
             }
         }

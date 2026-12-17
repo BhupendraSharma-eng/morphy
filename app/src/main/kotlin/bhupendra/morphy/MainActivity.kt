@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
+    private val homeTargets = HomeIconTargets()
     private val vm: HomeViewModel by viewModels()
     companion object { const val ACTION_VOICE_SETTINGS = "bhupendra.morphy.action.VOICE_SETTINGS" }
     private enum class Sheet { Closed, Settings, Voice }
@@ -87,6 +88,7 @@ class MainActivity : ComponentActivity() {
             MorphyTheme(dark = wallpaperDark) {
               androidx.compose.runtime.CompositionLocalProvider(LocalAppMenu provides { vm.appMenu = it }) {
                 HomeScreen(
+                    homeTargets = homeTargets,
                     onAddWidget = ::addWidget,
                     vm = vm,
                     hasMic = { checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED },
@@ -244,6 +246,7 @@ class MainActivity : ComponentActivity() {
     /** Pressing Home while already home resets to a calm state. */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        homeTargets.reply(intent)
         handleResume(intent)
         if (intent.hasCategory(Intent.CATEGORY_HOME)) {
             vm.drawer.close()

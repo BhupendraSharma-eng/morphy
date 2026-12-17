@@ -78,7 +78,12 @@ fun AppTile(
     }
     val mask = remember(app.pkg, px) { catalog.shapeMask(app, px) }
     val view = androidx.compose.ui.platform.LocalView.current
-    val coords = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
+    val coords = remember(app.key) { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
+    val targets = bhupendra.morphy.LocalHomeTargets.current
+    androidx.compose.runtime.DisposableEffect(targets, app.key) {
+        targets?.register(coords, app.component, app.user) { coords[0] }
+        onDispose { targets?.remove(coords) }
+    }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.84f else 1f, MaterialTheme.motionScheme.fastSpatialSpec(), label = "press")
@@ -93,7 +98,7 @@ fun AppTile(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
                     coords[0]?.takeIf { it.isAttached }?.boundsInWindow()?.let { b ->
-                        bhupendra.morphy.device.LaunchOrigin.set(view, android.graphics.Rect(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()))
+                        bhupendra.morphy.device.LaunchOrigin.set(app.key, view, android.graphics.Rect(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()))
                     }
                     onClick()
                 },

@@ -82,14 +82,23 @@ class AppIcon(val image: ImageBitmap, val tintable: Boolean)
  * onClick; read once by [AppCatalog.launch] (stale after a second — e.g. launches the agent makes later).
  */
 object LaunchOrigin {
-    private var view: android.view.View? = null
-    private var rect: android.graphics.Rect? = null
-    private var at = 0L
-    fun set(v: android.view.View, r: android.graphics.Rect) { view = v; rect = r; at = android.os.SystemClock.uptimeMillis() }
-    fun take(): Pair<android.view.View, android.graphics.Rect>? {
-        val v = view; val r = rect
-        view = null; rect = null
-        return if (v != null && r != null && android.os.SystemClock.uptimeMillis() - at < 1000) v to r else null
+    private data class Tap(
+        val key: String,
+        val view: java.lang.ref.WeakReference<android.view.View>,
+        val rect: android.graphics.Rect,
+        val at: Long = android.os.SystemClock.uptimeMillis(),
+    )
+    private val pending = java.util.concurrent.atomic.AtomicReference<Tap?>()
+
+    fun set(app: String, view: android.view.View, rect: android.graphics.Rect) {
+        pending.set(Tap(app, java.lang.ref.WeakReference(view), rect))
+    }
+
+    fun take(app: String): Pair<android.view.View, android.graphics.Rect>? {
+        val tap = pending.getAndSet(null) ?: return null
+        if (tap.key != app || tap.rect.isEmpty || android.os.SystemClock.uptimeMillis() - tap.at >= 1000) return null
+        val view = tap.view.get()?.takeIf { it.isAttachedToWindow } ?: return null
+        return view to tap.rect
     }
 }
 
@@ -334,7 +343,7 @@ class AppCatalog(private val context: Context, private val scope: CoroutineScope
 
     fun launch(e: AppEntry): Boolean = runCatching {
         // Tapped from a tile: the app grows out of its icon instead of the generic open transition.
-        val origin = LaunchOrigin.take()
+        val origin = LaunchOrigin.take(e.key)
         val opts = origin?.let { (v, r) ->
             android.app.ActivityOptions.makeScaleUpAnimation(v, r.left, r.top, r.width(), r.height()).toBundle()
         }

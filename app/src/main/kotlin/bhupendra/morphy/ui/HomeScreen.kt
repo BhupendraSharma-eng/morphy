@@ -15,7 +15,18 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.background
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.runtime.CompositionLocalProvider
+import bhupendra.morphy.LocalHomeTargets
+import bhupendra.morphy.HomeIconTargets
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -42,9 +53,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.ArrowUpward
@@ -70,18 +78,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import bhupendra.morphy.auto.Emergency
 import bhupendra.morphy.core.workspace.WorkspacePhase
@@ -95,6 +98,7 @@ import kotlin.math.abs
 
 @Composable
 fun HomeScreen(
+    homeTargets: HomeIconTargets,
     vm: HomeViewModel,
     hasMic: () -> Boolean,
     onOpenApps: () -> Unit,
@@ -153,6 +157,14 @@ fun HomeScreen(
     // Leaving a page takes its keyboard with it: the input bar's focus doesn't follow you to Spaces or Conversations.
     val pageFocus = androidx.compose.ui.platform.LocalFocusManager.current
     val pageKeyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    var searching by remember { mutableStateOf(false) }
+    fun closeSearch() {
+        if (!searching) return
+        searching = false
+        pageFocus.clearFocus(force = true)
+        pageKeyboard?.hide()
+    }
+    LaunchedEffect(vm.keyboardDismissals) { closeSearch() }
     LaunchedEffect(pager) {
         var last = pager.targetPage
         androidx.compose.runtime.snapshotFlow { pager.targetPage }.collect { p ->
@@ -163,12 +175,13 @@ fun HomeScreen(
     // Entering an approval hides the keyboard so the first tap reaches Allow or Cancel.
     LaunchedEffect(workspace.phase) {
         if (workspace.phase == WorkspacePhase.APPROVAL) {
+            closeSearch()
             pageFocus.clearFocus(force = true)
             pageKeyboard?.hide()
         }
     }
-    LaunchedEffect(pager) { vm.homeRequests.collect { if (pager.currentPage != HOME_PAGE) pager.animateScrollToPage(HOME_PAGE) } }
-    LaunchedEffect(pager) { vm.spacesRequests.collect { pager.animateScrollToPage(0) } }
+    LaunchedEffect(pager) { vm.homeRequests.collect { closeSearch(); if (pager.currentPage != HOME_PAGE) pager.animateScrollToPage(HOME_PAGE) } }
+    LaunchedEffect(pager) { vm.spacesRequests.collect { closeSearch(); pager.animateScrollToPage(0) } }
     BackHandler(enabled = pager.currentPage != HOME_PAGE) { pageScope.launch { pager.animateScrollToPage(HOME_PAGE) } }
 
     Box(
@@ -187,7 +200,7 @@ fun HomeScreen(
           bhupendra.morphy.Startup.mark("home composed")
           kotlinx.coroutines.delay(250); sidePages = 1
       }
-      androidx.compose.foundation.pager.HorizontalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = sidePages) { page ->
+      androidx.compose.foundation.pager.HorizontalPager(pager, Modifier.fillMaxSize().then(if (searching) Modifier.clearAndSetSemantics { } else Modifier), userScrollEnabled = !searching, beyondViewportPageCount = sidePages) { page ->
         if (page == 0) { SpacesPage(vm, onAddWidget); return@HorizontalPager }
         if (page == 2) { ConversationsPage(vm, onDone = { pageScope.launch { pager.animateScrollToPage(HOME_PAGE) } }); return@HorizontalPager }
         Box(
@@ -200,9 +213,14 @@ fun HomeScreen(
                     if (settings.doubleTapSleep) detectTapGestures(onDoubleTap = { vm.sleepScreen() })
                 }
         ) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+        CompositionLocalProvider(LocalHomeTargets provides homeTargets) {
+        // Only an editor inside a Home card may resize Home, including during search exit.
+        var homeFocused by remember { mutableStateOf(false) }
+        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+            .onFocusChanged { homeFocused = it.hasFocus }.focusGroup()
+            .then(if (homeFocused && !searching) Modifier.imePadding() else Modifier)) {
             @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-            val typing = androidx.compose.foundation.layout.WindowInsets.isImeVisible
+            val typing = homeFocused && !searching && androidx.compose.foundation.layout.WindowInsets.isImeVisible
             val parked = vm.launcherCalm && !Demo.active
             val showHome = parked || vm.canvas.isEmpty()
             val offer = if (parked && vm.input.isEmpty()) vm.resumeOffer else null
@@ -244,6 +262,7 @@ fun HomeScreen(
             val buttonsOnly = buttonApproval(rows.firstOrNull(), waiting, Demo.waiting.value)
             LaunchedEffect(buttonsOnly) {
                 if (buttonsOnly) {
+                    closeSearch()
                     pageFocus.clearFocus(force = true)
                     pageKeyboard?.hide()
                 }
@@ -312,7 +331,7 @@ fun HomeScreen(
                 }
             }
 
-            // The input bar is always a launch pad: swipe up from it for apps (even out of a long text field).
+            // The bar still accepts the drawer swipe while its central tap target opens search.
             // The workspace row sits in the layout, not over it, and disappears while nothing is running.
             Box(Modifier.fillMaxWidth().nestedScroll(homeScroll)) {
                 Column(Modifier.fillMaxWidth()) {
@@ -321,9 +340,10 @@ fun HomeScreen(
                         onStop = { vm.graph.runtime.cancelWorkspace(it) },
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                     )
-                    IntentBar(vm, settings.themedIcons, hasMic, onOpenApps, workspace.phase, buttonsOnly)
+                    IntentBar(vm, hasMic, onOpenApps, workspace.phase, buttonsOnly) { searching = true }
                 }
             }
+        }
         }
         }
       }
@@ -337,6 +357,34 @@ fun HomeScreen(
             }
         }
         AppDrawer(vm)
+        val anchor = TransformOrigin(0.5f, 0.95f)
+        val motion = MaterialTheme.motionScheme
+        val backProgress = remember { Animatable(0f) }
+        LaunchedEffect(searching) { if (searching) backProgress.snapTo(0f) }
+        androidx.compose.animation.AnimatedVisibility(
+            visible = searching,
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                transformOrigin = anchor
+                scaleX = 1f - 0.06f * backProgress.value
+                scaleY = scaleX
+                alpha = 1f - 0.2f * backProgress.value
+            },
+            enter = fadeIn(motion.fastEffectsSpec()) +
+                scaleIn(motion.defaultSpatialSpec(), initialScale = 0.92f, transformOrigin = anchor),
+            exit = fadeOut(motion.fastEffectsSpec()) +
+                scaleOut(motion.fastSpatialSpec(), targetScale = 0.96f, transformOrigin = anchor),
+        ) {
+            HomeSearchPage(vm, settings.themedIcons, ::closeSearch)
+        }
+        PredictiveBackHandler(enabled = searching) { events ->
+            try {
+                events.collect { backProgress.snapTo(it.progress) }
+                closeSearch()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                pageScope.launch { backProgress.animateTo(0f, motion.fastSpatialSpec()) }
+                throw cancelled
+            }
+        }
     }
 }
 
@@ -531,23 +579,14 @@ private fun Header(onOpenSettings: () -> Unit, onClear: () -> Unit, showClear: B
 @Composable
 private fun IntentBar(
     vm: HomeViewModel,
-    themed: Boolean,
     hasMic: () -> Boolean,
     onOpenApps: () -> Unit,
     workspacePhase: WorkspacePhase,
     buttonApproval: Boolean,
+    onSearch: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
-    val keyboard = LocalSoftwareKeyboardController.current
-    val focus = remember { FocusRequester() }
-    val apps by vm.graph.catalog.apps.collectAsState()
-    // Universal search runs off the main thread on every keystroke (debounced a hair so fast typing stays smooth).
-    val results by produceState(bhupendra.morphy.device.SearchResults.Empty, vm.input, apps) {
-        if (vm.input.isBlank()) { value = bhupendra.morphy.device.SearchResults.Empty; return@produceState }
-        delay(40)
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { vm.graph.search.search(vm.input) }
-    }
     // While a decision or a running workspace task is on screen, its own control is the only Stop.
     val workspaceBusy = buttonApproval || workspacePhase == WorkspacePhase.APPROVAL || workspacePhase == WorkspacePhase.RUNNING
     val busy = !workspaceBusy && (vm.mood is AgentMood.Thinking || vm.mood is AgentMood.Acting || vm.mood == AgentMood.Speaking)
@@ -556,28 +595,13 @@ private fun IntentBar(
         workspacePhase == WorkspacePhase.APPROVAL || buttonApproval -> AgentMood.Idle
         else -> vm.mood
     }
-    var focused by remember { mutableStateOf(false) }
-
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Instant local results while you type — no AI round-trip needed to open things.
-        // weight(fill = false): the bar below is measured first and always keeps its height;
-        // the panel gets only the space that's left and scrolls inside it.
-        AnimatedVisibility(
-            !results.isEmpty,
-            modifier = Modifier.weight(1f, fill = false),
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-        ) {
-            SearchPanel(results, vm, themed, onDone = { vm.input = ""; keyboard?.hide() })
-        }
-
         AnimatedVisibility((vm.mood is AgentMood.Acting && !workspaceBusy) || vm.mood == AgentMood.Listening, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
             val label = when (val m = vm.mood) { is AgentMood.Acting -> m.label + "…"; AgentMood.Listening -> "Listening…"; else -> "" }
             Text(label, style = MaterialTheme.typography.labelLargeEmphasized, color = scheme.primary, modifier = Modifier.padding(start = 20.dp))
         }
 
-        // Grows with long messages (up to 5 lines): a pill at one line, a soft card when taller. The orb and the
-        // action button stay on the bottom row, like a messaging app.
+        // The draft is a preview. Only the search page owns an editable field.
         Surface(
             shape = androidx.compose.foundation.shape.RoundedCornerShape(34.dp),
             color = scheme.surfaceContainerHighest,
@@ -606,30 +630,22 @@ private fun IntentBar(
                 ) { AgentOrb(orbMood, vm.voiceLevel, size = 44.dp) }
 
                 Spacer(Modifier.size(10.dp))
-                Box(Modifier.weight(1f).heightIn(min = 52.dp).padding(vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
+                Box(Modifier.weight(1f).heightIn(min = 52.dp)
+                    .semantics { contentDescription = "Search apps and ask Morphy" }
+                    .clickable(onClickLabel = "Search", onClick = onSearch)
+                    .padding(vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
                     val liveCaption by vm.graph.live.caption.collectAsState()
-                    if (vm.input.isEmpty()) Text(
+                    Text(
+                        if (vm.input.isNotEmpty()) vm.input else
                         if (handsFree) liveCaption.ifBlank { "Hands-free · tap the orb to end" }.let { c ->
                             val usd by vm.graph.live.sessionUsd.collectAsState()
                             if (usd >= 0.005) "$c  ·  ≈ \$${"%.2f".format(usd)}" else c
                         }
                         else if (vm.mood == AgentMood.Listening) "Go ahead, I'm listening"
                         else if (!vm.graph.settings.state.collectAsState().value.aiEnabled) "Open an app, call, set an alarm…"
-                        else if (focused) "Open, ask, or do anything…" else "What do you want to do?",
+                        else "What do you want to do?",
                         style = MaterialTheme.typography.bodyLarge, color = scheme.onSurfaceVariant,
                         maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    )
-                    BasicTextField(
-                        value = vm.input,
-                        onValueChange = { vm.input = it },
-                        singleLine = false,
-                        maxLines = 5,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
-                        cursorBrush = SolidColor(scheme.primary),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { haptics.performHapticFeedback(HapticFeedbackType.Confirm); vm.submit() }),
-                        modifier = Modifier.fillMaxWidth().focusRequester(focus)
-                            .onFocusChanged { focused = it.isFocused; if (it.isFocused) vm.graph.prewarm() },
                     )
                 }
 
