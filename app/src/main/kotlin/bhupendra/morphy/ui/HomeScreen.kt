@@ -368,7 +368,13 @@ fun HomeScreen(
                                 val exposed = !searching && pager.settledPage == HOME_PAGE &&
                                     !pager.isScrollInProgress && !listState.isScrollInProgress
                                 CompositionLocalProvider(LocalHomeTargets provides homeTargets.takeIf { exposed }) {
-                                    SurfaceCard(g, vm.graph.catalog, settings.themedIcons, onAction = { vm.perform(it) })
+                                    SurfaceCard(
+                                        g,
+                                        vm.graph.catalog,
+                                        settings.themedIcons,
+                                        onAction = { vm.perform(it) },
+                                        onDismissChip = { vm.dismissChip(it) },
+                                    )
                                 }
                             }
                         }

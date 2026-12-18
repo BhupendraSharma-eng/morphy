@@ -52,8 +52,30 @@ class Habits(private val context: Context) {
     }
 
     // ---- Suggestion chips: learn which ones you use, retire the ones you don't -----------------------------
-    private val chips = load("chips")              // key -> {"shown": [epochDay…], "taps": [ms…]}
+    private val chips = load("chips")              // key -> {"shown": [epochDay…], "taps": [ms…], "completedAt": ms, "dismissedUntil": ms}
     private val alarms = load("alarms")            // "HH:MM" -> [ms]
+
+    init {
+        pruneIneligibleTasks()
+    }
+
+    /** Removes stale meta/one-off tasks (e.g. "try again", "Send hi to ...") from persisted habits on load. */
+    @Synchronized private fun pruneIneligibleTasks() {
+        val stale = tasks.keys().asSequence().filterNot(HabitSuggestionPolicy::isEligibleTaskHabit).toList()
+        if (stale.isEmpty()) return
+        var chipsChanged = false
+        stale.forEach { k ->
+            tasks.remove(k)
+            val chipKey = "task:${k.lowercase()}"
+            if (chips.has(chipKey)) {
+                chips.remove(chipKey)
+                chipsChanged = true
+            }
+        }
+        tasksCache = null
+        save("tasks", tasks)
+        if (chipsChanged) save("chips", chips)
+    }
 
     /** A chip was on screen today (counted once per day). */
     @Synchronized fun chipShown(key: String) {
@@ -69,6 +91,37 @@ class Habits(private val context: Context) {
         val o = chips.optJSONObject(key) ?: JSONObject().also { chips.put(key, it) }
         o.put("taps", JSONArray((times(o.optJSONArray("taps") ?: JSONArray()) + System.currentTimeMillis()).takeLast(20)))
         save("chips", chips)
+    }
+
+    /** Suppresses a chip for a cooldown window after its action is executed. */
+    @Synchronized fun chipCompleted(key: String, now: Long = System.currentTimeMillis()) {
+        val o = chips.optJSONObject(key) ?: JSONObject().also { chips.put(key, it) }
+        o.put("completedAt", now)
+        tasksCache = null
+        save("chips", chips)
+    }
+
+    /** Explicitly dismisses a suggestion chip (and retires it if it came from repeated tasks). */
+    @Synchronized fun chipDismissed(key: String, now: Long = System.currentTimeMillis()) {
+        val o = chips.optJSONObject(key) ?: JSONObject().also { chips.put(key, it) }
+        o.put("dismissedUntil", now + HabitSuggestionPolicy.DISMISS_MS)
+        if (key.startsWith("task:")) {
+            val target = key.removePrefix("task:")
+            val matching = tasks.keys().asSequence().filter { it.lowercase() == target }.toList()
+            if (matching.isNotEmpty()) {
+                matching.forEach(tasks::remove)
+                save("tasks", tasks)
+            }
+        }
+        tasksCache = null
+        save("chips", chips)
+    }
+
+    @Synchronized fun isChipSuppressed(key: String, now: Long = System.currentTimeMillis()): Boolean {
+        val o = chips.optJSONObject(key) ?: return false
+        val completedAt = if (o.has("completedAt")) o.optLong("completedAt") else null
+        val dismissedUntil = if (o.has("dismissedUntil")) o.optLong("dismissedUntil") else null
+        return HabitSuggestionPolicy.isSuppressed(completedAt, dismissedUntil, now)
     }
 
     /**
@@ -169,11 +222,15 @@ class Habits(private val context: Context) {
 
     @Synchronized fun recordLaunch(pkg: String) { stamp(launches, pkg, "launches", 60); ranked = null }
 
-    /** You asked Morphy for [text]; repeated asks become suggestions. */
+    /** You asked Morphy for [text]; safe, repeatable asks become suggestions (with a post-run cooldown). */
     @Synchronized fun recordTask(text: String) {
-        val t = text.trim().replace(Regex("\\s+"), " ")
-        if (t.length !in 3..60) return
+        val t = HabitSuggestionPolicy.normalizeTask(text)
+        if (!HabitSuggestionPolicy.isEligibleTaskHabit(t)) return
+        val now = System.currentTimeMillis()
         stamp(tasks, t, "tasks", 20, maxKeys = 120)
+        val lower = t.lowercase()
+        chipCompleted("task:$lower", now)
+        if (lower == "torch") chipCompleted("torch", now)
         tasksCache = null
     }
 
@@ -222,6 +279,8 @@ class Habits(private val context: Context) {
     private fun computeTopTasks(limit: Int, now: Long): List<String> {
         val hour = hourOf(now)
         return tasks.keys().asSequence().mapNotNull { t ->
+            if (!HabitSuggestionPolicy.isEligibleTaskHabit(t)) return@mapNotNull null
+            if (isChipSuppressed("task:${t.lowercase()}", now)) return@mapNotNull null
             val at = times(tasks.getJSONArray(t)).filter { now - it < 30 * DAY }
             if (at.size < 2) null else t to at.sumOf { decay(now - it) * timeOfDay(hourOf(it), hour) }
         }.sortedByDescending { it.second }.take(limit).map { it.first }.toList()

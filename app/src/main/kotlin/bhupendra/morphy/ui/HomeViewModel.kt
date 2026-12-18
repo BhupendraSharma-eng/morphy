@@ -266,7 +266,10 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             viewModelScope.launch {
                 val out = m.tool.run(m.args)
                 val surface = out.surface
-                if (m.tool.spec.name != "open_app") graph.catalog.habits.recordTask(text)   // app opens are learned as launches
+                if (m.tool.spec.name != "open_app") {
+                    graph.catalog.habits.recordTask(text)   // app opens are learned as launches
+                    refreshGlance()
+                }
                 if (spoken && m.tool.spec.name != "open_app") speakIfVoice(out.result)
                 when {
                     surface != null -> canvas += CanvasItem.Card(surface)
@@ -300,6 +303,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         // The turn lives in the app-scoped runtime: it keeps going if you leave home mid-answer.
         // After a quiet gap the old conversation is archived first, so this starts fresh.
         graph.catalog.habits.recordTask(text)
+        refreshGlance()
         viewModelScope.launch {
             graph.conversations.beforeAsk()
             syncConversation()
@@ -315,7 +319,11 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun perform(action: Action, from: String? = null) {
-        chipKeys[action]?.let(graph.catalog.habits::chipTapped)
+        chipKeys[action]?.let { key ->
+            graph.catalog.habits.chipTapped(key)
+            graph.catalog.habits.chipCompleted(key)
+            refreshGlance()
+        }
         when (action) {
             is Action.Say -> submit(action.text)
             is Action.Launch -> {
@@ -361,6 +369,12 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismiss(key: String) { canvas.removeAll { it.key == key } }
+
+    fun dismissChip(action: Action) {
+        val key = chipKeys[action] ?: return
+        graph.catalog.habits.chipDismissed(key)
+        refreshGlance()
+    }
 
     /** Double-tap on empty home. Locks through the operator's accessibility service; asks to enable it if off. */
     fun sleepScreen() {

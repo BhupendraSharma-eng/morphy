@@ -33,17 +33,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearWavyProgressIndicator
@@ -101,6 +105,8 @@ fun SurfaceCard(
     /** Shows a 🔊 button that reads the card aloud (tap again to stop). */
     onReadAloud: (() -> Unit)? = null,
     reading: Boolean = false,
+    /** Long-pressing a Glance suggestion pill dismisses it. */
+    onDismissChip: ((Action) -> Unit)? = null,
 ) {
     val colors = toneColors(surface.tone)
     val form = rememberFormState(surface)
@@ -177,25 +183,39 @@ fun SurfaceCard(
                 is Block.Chips -> if (surface.id == "glance") {
                     if (g.options.isNotEmpty()) {
                         val haptics = LocalHapticFeedback.current
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            g.options.chunked(2).forEach { row ->
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    row.forEach { o ->
-                                        Button(
-                                            onClick = { haptics.performHapticFeedback(HapticFeedbackType.ContextClick); onAction(o.action) },
-                                            modifier = Modifier.weight(1f),
-                                            shapes = ButtonDefaults.shapes(),
-                                            colors = ButtonDefaults.filledTonalButtonColors(),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                        ) {
-                                            Text(
-                                                o.label,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                maxLines = 1,
-                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(g.options, key = { it.label }) { o ->
+                                Row(
+                                    modifier = Modifier
+                                        .heightIn(min = 32.dp)
+                                        .widthIn(max = 200.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(MaterialTheme.colorScheme.secondaryContainer)
+                                        .combinedClickable(
+                                            onClick = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                                onAction(o.action)
+                                            },
+                                            onLongClick = onDismissChip?.let { dismiss ->
+                                                {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    dismiss(o.action)
+                                                }
+                                            },
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        o.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                         }

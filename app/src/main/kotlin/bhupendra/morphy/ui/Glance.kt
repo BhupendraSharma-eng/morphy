@@ -92,16 +92,14 @@ class Glance(private val graph: AppGraph, private val context: Context) {
         val handled = if (Demo.active) 7 else graph.autoReply.log.value.count { System.currentTimeMillis() - it.at < 12 * 3_600_000 }
         val activeRules = if (Demo.active) 2 else graph.rules.rules.value.count { it.enabled }
 
-        val habits = graph.catalog.habits
-        val usageAccess = habits.hasUsageAccess()
         val shelf = graph.later.items.value.size
-        val chips = listOfNotNull(
+        val utility = listOfNotNull(
             quietKeys.takeIf { it.size >= 2 }?.let { Option("🗂 Move ${it.size} to Later", Action.ShelveNotifications(it)) },
             shelf.takeIf { it > 0 && !Demo.active }?.let { Option("Later · $it", Action.OpenPage("later")) },
-        ) +
-            suggestions(hour, notifs, hasAccess, handled, activeRules) +
-            listOfNotNull(Option("Learn the apps I use", Action.RequestPermission(DeviceTools.PERMISSION_USAGE)).takeIf { !usageAccess && !Demo.active })
-        blocks += Block.Chips(chips)
+        )
+        val suggestionLimit = (bhupendra.morphy.device.HabitSuggestionPolicy.MAX_HOME_CHIPS - utility.size).coerceAtLeast(0)
+        val chips = utility + suggestions(hour, notifs, hasAccess, handled, activeRules, suggestionLimit)
+        if (chips.isNotEmpty()) blocks += Block.Chips(chips)
         if (!hasAccess) blocks += Block.Buttons(listOf(
             ButtonSpec("Let me see notifications", Action.RequestPermission(DeviceTools.PERMISSION_NOTIFICATIONS), ButtonStyle.Tonal)
         ))
@@ -125,7 +123,11 @@ class Glance(private val graph: AppGraph, private val context: Context) {
      * weighted by whether you use it — chips you keep ignoring sink and drop off; ones you tap rise. Only what can
      * run is offered: with AI off, just the on-device ones.
      */
-    private fun suggestions(hour: Int, notifs: List<Notif>, hasAccess: Boolean, handled: Int, activeRules: Int): List<Option> {
+    private fun suggestions(hour: Int, notifs: List<Notif>, hasAccess: Boolean, handled: Int, activeRules: Int, limit: Int): List<Option> {
+        if (limit <= 0) {
+            chipKeys = emptyMap()
+            return emptyList()
+        }
         val habits = graph.catalog.habits
         val t = graph.tools
         val aiOn = graph.settings.state.value.aiOn || Demo.active
@@ -138,9 +140,9 @@ class Glance(private val graph: AppGraph, private val context: Context) {
         if (handled > 0) c += C("handled", Option("✓ Handled $handled", Action.OpenPage("activity")), 3.0, learnable = false)
         if (activeRules > 0) c += C("rules", Option("Auto-replies ($activeRules)", Action.RunTool("list_auto_replies", "{}")), 2.8, learnable = false)
 
-        // What you keep asking for, likeliest-at-this-hour first.
-        if (!Demo.active) habits.topTasks(3).forEachIndexed { i, task ->
-            val label = "↻ " + task.replaceFirstChar(Char::uppercase).let { if (it.length > 26) it.take(25).trimEnd() + "…" else it }
+        // Safe, repeatable tasks you keep asking for, likeliest-at-this-hour first.
+        if (!Demo.active) habits.topTasks(bhupendra.morphy.device.HabitSuggestionPolicy.MAX_TASK_SUGGESTIONS).forEachIndexed { i, task ->
+            val label = bhupendra.morphy.device.HabitSuggestionPolicy.formatTaskChipLabel(task)
             c += C("task:" + task.lowercase(), Option(label, Action.Say(task)), 2.6 - i * 0.2)
         }
 
@@ -164,14 +166,13 @@ class Glance(private val graph: AppGraph, private val context: Context) {
         if (hour >= 19 || hour < 6) c += C("torch", Option("Torch", Action.Say("torch")), 0.9)
 
         fun works(o: Option) = aiOn || (o.action as? Action.Say)?.let { graph.local.match(it.text) != null } ?: true
-        val picked = c.filter { works(it.option) }
+        val picked = c.filter { works(it.option) && (!it.learnable || Demo.active || !habits.isChipSuppressed(it.key)) }
             .map { it to if (it.learnable) it.score * habits.chipWeight(it.key) else it.score }
             .sortedByDescending { it.second }
             .distinctBy { (it.first.option.action as? Action.Say)?.text?.lowercase() ?: it.first.key }
-            .take(5).map { it.first }
-            .ifEmpty { if (aiOn) listOf(C("surprise", Option("Surprise me", Action.Say("Show me something delightful I can do with my phone right now")), 0.1)) else emptyList() }
+            .take(limit).map { it.first }
         if (!Demo.active) picked.filter { it.learnable }.forEach { habits.chipShown(it.key) }
-        chipKeys = picked.associate { it.option.action to it.key }
+        chipKeys = picked.filter { it.learnable }.associate { it.option.action to it.key }
         return picked.map { it.option }
     }
 
