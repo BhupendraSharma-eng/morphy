@@ -104,7 +104,10 @@ import bhupendra.morphy.core.surface.Surface
 import bhupendra.morphy.core.surface.Tone
 import bhupendra.morphy.data.SettingsStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -142,6 +145,7 @@ class DeviceTools(
     /** False until the camera callback has reported a mode. A default of off would be a guess. */
     @Volatile var torchKnown = false
         private set
+    private val torchUpdates = MutableStateFlow(0L to TorchView(known = false, on = false))
     val scoutDrop = ScoutDropShare(context)
 
     init {
@@ -149,8 +153,12 @@ class DeviceTools(
             override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
                 torchOn = enabled
                 torchKnown = true
+                torchUpdates.value = (torchUpdates.value.first + 1L) to TorchView(known = true, on = enabled)
             }
-            override fun onTorchModeUnavailable(cameraId: String) { torchKnown = false }
+            override fun onTorchModeUnavailable(cameraId: String) {
+                torchKnown = false
+                torchUpdates.value = (torchUpdates.value.first + 1L) to TorchView(known = false, on = false)
+            }
         }, Handler(Looper.getMainLooper()))
         (context.applicationContext as? Application)?.let { app -> runCatching { scoutDrop.install(app) } }
     }
@@ -251,8 +259,15 @@ class DeviceTools(
         val id = idResult.getOrNull()
         if (id == null) return@tool ToolOutcome(torchResult(absent = true, requestedOn = on, before = before, accepted = false, after = before))
         if (before.known && before.on == on) return@tool ToolOutcome(torchResult(absent = false, requestedOn = on, before = before, accepted = true, after = before))
+        val seqBefore = torchUpdates.value.first
         val accepted = runCatching { camera.setTorchMode(id, on) }.isSuccess
-        val after = if (accepted && torchKnown && torchOn == on) TorchView(true, torchOn) else TorchView(false, false)
+        val after = if (accepted) {
+            withTimeoutOrNull(750L) {
+                torchUpdates.first { (seq, view) -> seq > seqBefore && (!view.known || view.on == on) }.second
+            } ?: if (torchKnown && torchOn == on) TorchView(true, torchOn) else TorchView(false, false)
+        } else {
+            TorchView(false, false)
+        }
         ToolOutcome(torchResult(absent = false, requestedOn = on, before = before, accepted = accepted, after = after))
     }
 
