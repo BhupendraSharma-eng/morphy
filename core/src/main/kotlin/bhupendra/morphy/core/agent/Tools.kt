@@ -65,6 +65,8 @@ data class ToolOutcome(
     val surface: Surface? = null,
     /** Optional messaging delivery/attempt state: "submitted", "sent", "unknown", "blocked". */
     val messageStatus: String? = null,
+    /** Local stop decision. Skip sibling calls and do not ask the model to retry. */
+    val endTurn: Boolean = false,
 )
 
 /** Side-effect-free preflight result checked before prompting the user for send approval. */

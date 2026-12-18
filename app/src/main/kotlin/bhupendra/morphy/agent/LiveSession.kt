@@ -146,6 +146,7 @@ class LiveSession(private val graph: AppGraph) {
     private var handle: String? = null
     private var lastActivity = 0L
     private val running = mutableSetOf<String>()      // tool call ids in flight
+    @Volatile private var stoppedOperatorGeneration: Int? = null
     @Volatile private var tainted = false              // untrusted content read this session → Act tools ask first
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -592,7 +593,7 @@ class LiveSession(private val graph: AppGraph) {
             // Same trust rule as typed turns (after reading others' content, per the autonomy dial) — but asked out
             // loud: the call is parked and the model asks you; your "yes" comes back through confirm_action.
             if (tainted && graph.settings.state.value.autonomy.gatesAfterUntrusted(tool.spec)) {
-                val id = park({ execute(tool, args) }, tool.spec.name, tool.spec.risk, finalExternal = false)
+                val id = park({ execute(tool, args, gen) }, tool.spec.name, tool.spec.risk, finalExternal = false)
                 running -= call.id
                 sendResult(g, gen, call, "NOT DONE YET — needs the user's OK. Ask them out loud, in one short " +
                     "sentence, whether to ${tool.spec.label.lowercase()}: ${describe(args)}. Then call $CONFIRM with id \"$id\" and approved true/false based on " +
@@ -600,7 +601,7 @@ class LiveSession(private val graph: AppGraph) {
                 return
             }
             if (!gate.acceptCallback(gen)) return
-            execute(tool, args)
+            execute(tool, args, gen)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -653,14 +654,16 @@ class LiveSession(private val graph: AppGraph) {
     }
 
     /** Runs a tool for real: result text for the model, its card (if any) on screen. */
-    private suspend fun execute(tool: bhupendra.morphy.core.agent.Tool, args: JsonObject): String {
+    private suspend fun execute(tool: bhupendra.morphy.core.agent.Tool, args: JsonObject, gen: Int): String {
         if (tool.spec.name == "operate_phone") {
+            if (stoppedOperatorGeneration == gen) return "Background work stopped. Start a new session before retrying."
             val task = (args["task"] as? JsonPrimitive)?.contentOrNull.orEmpty()
             if (bhupendra.morphy.core.agent.MessageGoal.requested(task) ||
                 bhupendra.morphy.core.operator.MessagingGoal.parse(task) != null ||
                 args.containsKey("message")) return HandsFreeActionPolicy.SENSITIVE_REFUSED
         }
         val out = withContext(Dispatchers.Main) { tool.run(args) }
+        if (out.endTurn && gate.acceptCallback(gen)) stoppedOperatorGeneration = gen
         if (tool.spec.untrustedOutput) tainted = true
         out.surface?.let { s -> withContext(Dispatchers.Main) { post(CanvasItem.Card(s)) } }
         return out.result

@@ -145,4 +145,19 @@ class AgentTest {
         agent.run(script(), "Open Jalaj's chat").toList()
         assertEquals(1, opens)
     }
+
+    @Test fun `terminal operator stop skips sibling calls and replanning`() = runTest {
+        val stop = object : Tool {
+            override val spec = ToolSpec("operate_phone", "operate", schema {}, Risk.Act)
+            override suspend fun run(args: JsonObject) = ToolOutcome("Stopped for lack of progress.", endTurn = true)
+        }
+        val p = ScriptedProvider({ LlmEvent.Completed("", listOf(
+            ToolCall("c1", "operate_phone", "{}"), ToolCall("c2", "torch", "{}")
+        )) })
+        val events = Agent(ToolRegistry(listOf(stop, torch)), { "sys" }).run(p, "check orders").toList()
+        assertEquals(0, torch.calls)
+        assertEquals(1, p.requests.size)
+        assertTrue(events.contains(AgentEvent.Reply("Stopped for lack of progress.")))
+        assertEquals(AgentEvent.Done, events.last())
+    }
 }

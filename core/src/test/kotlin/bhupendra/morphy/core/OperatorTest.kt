@@ -268,4 +268,61 @@ class OperatorTest {
         assertFalse(result.sentSomething)
         assertEquals(MessageStatus.Unknown, result.messageStatus)
     }
+
+    private class Background(private val states: List<String>) : Screen {
+        override val backend = bhupendra.morphy.core.operator.ScreenBackend.Quiet
+        var actions = 0
+        override suspend fun observe() = ScreenSnapshot("Test", states[actions % states.size])
+        override fun target(id: Int) = Target(id, "Next")
+        override suspend fun act(action: UiAction): String { actions++; return "ok" }
+    }
+
+    @Test fun `quiet stops repeated taps even if explanations change`() = runTest {
+        val phone = Background(listOf("same"))
+        val p = Script(*Array(3) { "tap" to """{"id":1,"why":"try $it"}""" })
+        val r = OperatorLoop(p, phone, Ui(true), deepEffort = "high").run("check orders")
+        assertTrue(r.endTurn)
+        assertFalse(r.success)
+        assertEquals(3, phone.actions)
+        assertTrue(p.requests.all { it.reasoningEffort == "low" })
+    }
+
+    @Test fun `quiet stops cycling between two pages`() = runTest {
+        val phone = Background(listOf("orders", "details"))
+        val p = Script(*Array(6) { "tap" to """{"id":1}""" })
+        assertTrue(OperatorLoop(p, phone, Ui(true)).run("check orders").endTurn)
+        assertEquals(6, phone.actions)
+    }
+
+    @Test fun `quiet permits a changed route followed by completion`() = runTest {
+        val phone = Background(listOf("A","B","A","B","C"))
+        val p = Script(*Array(4) { "tap" to """{"id":1}""" }, "done" to """{"summary":"found it"}""")
+        val r = OperatorLoop(p, phone, Ui(true)).run("check orders")
+        assertTrue(r.success)
+        assertFalse(r.endTurn)
+    }
+
+    @Test fun `quiet stops changing notes without screen progress`() = runTest {
+        val p = Script(*Array(5) { "note" to """{"text":"new $it"}""" })
+        val r = OperatorLoop(p, Background(listOf("same")), Ui(true)).run("check orders")
+        assertTrue(r.endTurn)
+        assertEquals(5, p.requests.size)
+    }
+
+    @Test fun `quiet request budget counts nudges even on changing screens`() = runTest {
+        var calls = 0
+        val provider = object : LlmProvider {
+            override val id = "fake"
+            override fun stream(request: LlmRequest) = flow {
+                calls++
+                val actions = if (calls % 2 == 1) listOf(ToolCall("c$calls", "tap", """{"id":1}""")) else emptyList()
+                emit(LlmEvent.Completed("", actions))
+            }
+        }
+        val phone = Background(List(30) { "page $it" })
+        val r = OperatorLoop(provider, phone, Ui(true), maxSteps = 100).run("check orders")
+        assertTrue(r.endTurn)
+        assertEquals(20, calls)
+        assertEquals(10, phone.actions)
+    }
 }

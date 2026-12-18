@@ -459,6 +459,7 @@ class OperatorTool(
         )
 
         var sendAttempted = false
+        val screenOff = java.util.concurrent.atomic.AtomicBoolean(false)
         var stopReceiver: android.content.BroadcastReceiver? = null
         val result: OperatorResult? = try {
             coroutineScope {
@@ -475,15 +476,18 @@ class OperatorTool(
                 }
                 val receiver = object : android.content.BroadcastReceiver() {
                     override fun onReceive(c: android.content.Context?, intent: android.content.Intent?) {
-                        session.stop()
+                        if (intent?.action == android.content.Intent.ACTION_SCREEN_OFF) screenOff.set(true)
                         run.cancel()
+                        session.stop()
                     }
                 }
                 stopReceiver = receiver
                 runCatching {
                     ctx.registerReceiver(
                         receiver,
-                        android.content.IntentFilter(bhupendra.morphy.agent.TaskNotifier.ACTION_QUIET_STOP),
+                        android.content.IntentFilter(bhupendra.morphy.agent.TaskNotifier.ACTION_QUIET_STOP).apply {
+                            addAction(android.content.Intent.ACTION_SCREEN_OFF)
+                        },
                         android.content.Context.RECEIVER_NOT_EXPORTED,
                     )
                 }
@@ -499,6 +503,13 @@ class OperatorTool(
             stopReceiver?.let { runCatching { ctx.unregisterReceiver(it) } }
             notifier?.clearQuietTask()
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { session.close() }
+        }
+
+        if (result == null || result.endTurn || (session.isCancelled() && !session.secureBlocked)) {
+            val outcome = if (messaging) messagingToolOutcome(result, sendAttempted, isQuiet = true)
+                else ToolOutcome(result?.summary ?: "Background work stopped.")
+            val reason = if (screenOff.get()) "The screen turned off. " else ""
+            return outcome.copy(result = reason + outcome.result, endTurn = true)
         }
 
         if (session.secureBlocked) {
@@ -518,7 +529,6 @@ class OperatorTool(
             return messagingToolOutcome(result, sendAttempted, isQuiet = true)
         }
         return ToolOutcome(when {
-            result == null -> "Quiet virtual-display task was stopped. Your screen was not disturbed."
             result.success -> "Done quietly on the background display in ${result.steps} steps: ${result.summary}."
             else -> "Quiet virtual-display task did not finish after ${result.steps} steps: ${result.summary}."
         })

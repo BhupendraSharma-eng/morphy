@@ -177,6 +177,7 @@ class Agent(
             var tainted = false
             try {
                 val rounds = maxRounds()
+                var stopReason: String? = null
                 for (round in 0 until rounds) {
                     emit(AgentEvent.Thinking)
                     var completed: LlmEvent.Completed? = null
@@ -208,6 +209,10 @@ class Agent(
                     if (c.toolCalls.isEmpty()) { clean = true; break }
 
                     for (call in c.toolCalls) {
+                        if (stopReason != null) {
+                            history += Msg.ToolResult(call.id, call.name, "Skipped because this task stopped.")
+                            continue
+                        }
                         val tool = tools[call.name]
                         var args = runCatching { json.parseToJsonElement(call.argumentsJson) as? JsonObject }
                             .getOrNull() ?: JsonObject(emptyMap())
@@ -230,6 +235,7 @@ class Agent(
                                     preApprovedFromTurn = preApprovedFromTurn,
                                     emitEvent = { ev -> emit(ev) },
                                     onTainted = { tainted = true },
+                                    onStop = { stopReason = it },
                                 )
                             }
                         } else if (tool == null) {
@@ -244,6 +250,7 @@ class Agent(
                                 } else {
                                     args = approved
                                     val out = tool.run(args)
+                                    if (out.endTurn) stopReason = out.result
                                     if (tool.spec.untrustedOutput) tainted = true
                                     out.surface?.let { emit(AgentEvent.ShowSurface(it)) }
                                     out.result
@@ -257,6 +264,13 @@ class Agent(
                         history += Msg.ToolResult(call.id, call.name, result)
                     }
 
+                    val reason = stopReason
+                    if (reason != null) {
+                        history += Msg.Assistant(reason)
+                        emit(AgentEvent.TextDelta(reason))
+                        emit(AgentEvent.Reply(reason))
+                        break
+                    }
                     if (c.toolCalls.all { tools[it.name]?.spec?.terminal == true }) { clean = true; break }
                     if (round == rounds - 1) {
                         val stopped = if (tracker != null) {
@@ -270,6 +284,11 @@ class Agent(
                 if (tracker != null) {
                     tracker.verifiedIdentity(currentTurn, clock())?.let(::recordVerifiedIdentity)
                     when {
+                        stopReason != null -> {
+                            pendingGoal = null
+                            pendingAwaitingApproval = false
+                            pendingApprovedIntent = null
+                        }
                         tracker.status == MessageDeliveryStatus.PendingApproval -> {
                             pendingGoal = tracker.goal
                             pendingAwaitingApproval = true
@@ -309,6 +328,7 @@ class Agent(
         preApprovedFromTurn: Boolean,
         emitEvent: suspend (AgentEvent) -> Unit,
         onTainted: () -> Unit,
+        onStop: (String) -> Unit,
     ): String {
         val name = tool.spec.name
         val sendAction = tracker.isSendAction(name)
@@ -403,6 +423,7 @@ class Agent(
             } else tool.run(args)
             if (tool.spec.untrustedOutput) onTainted()
             tracker.onToolOutcome(name, args, out)
+            if (out.endTurn) onStop(out.result)
             out.surface?.let { emitEvent(AgentEvent.ShowSurface(tracker.boundSurface(it))) }
             if (sendAction && tracker.status == MessageDeliveryStatus.Blocked && tracker.approvedByUserEdit && tracker.approvedIntent != null) {
                 "${out.result}\nUser-approved draft to preserve: \"${tracker.approvedIntent!!.draft}\""

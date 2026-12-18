@@ -973,4 +973,22 @@ class MessagingAgentTest {
         agent.run(script, "In WhatsApp, send hi to Jalaj and ask him how he's doing").toList()
         assertEquals(listOf("Hi Jalaj, how are you doing?"), drafts)
     }
+
+    @Test fun `quiet stop ends a tracked send without another tool or model call`() = runTest {
+        var attempts = 0
+        val op = tool("operate_phone") {
+            attempts++
+            ToolOutcome("Stopped before sending.", messageStatus = "blocked", endTurn = true)
+        }
+        val agent = Agent(ToolRegistry(listOf(op)), { "sys" })
+        val args = """{"task":"In WhatsApp, send Jalaj: Hi","channel":"WhatsApp","recipient":"Jalaj","message":"Hi"}"""
+        val p = ScriptedStreamProvider(LlmEvent.Completed("", listOf(
+            ToolCall("a", "operate_phone", args), ToolCall("b", "operate_phone", args)
+        )))
+        val events = agent.run(p, "Send hi to Jalaj on WhatsApp").toList()
+        assertEquals(1, attempts)
+        assertEquals(1, p.requests.size)
+        assertTrue(events.contains(AgentEvent.Reply("Stopped before sending.")))
+        assertEquals(AgentEvent.Done, events.last())
+    }
 }

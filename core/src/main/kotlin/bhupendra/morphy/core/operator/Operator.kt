@@ -76,6 +76,7 @@ data class OperatorResult(
     val sentSomething: Boolean = false,
     /** Evidence-bound status when the task is a messaging goal. */
     val messageStatus: MessageStatus? = null,
+    val endTurn: Boolean = false,
 )
 
 /**
@@ -132,12 +133,21 @@ class OperatorLoop(
         } else {
             OperatorResult(false, "Stopped.", stepCount)
         }
+        val progress = if (screen.backend == ScreenBackend.Quiet) QuietProgress() else null
+        fun stopQuiet(steps: Int, reason: String): OperatorResult {
+            val summary = if (sendAttempted) "$reason Check the conversation before retrying." else reason
+            trace("quiet stop after $steps steps: $reason")
+            return cancelledResult(steps).copy(summary = summary, endTurn = true)
+        }
+        val limit = "I stopped at the background request limit to avoid spending more credits."
         for (step in 1..maxSteps) {
+            val before = last
             if (screen.isCancelled()) {
                 trace("step $step: cancelled")
                 return cancelledResult(step - 1)
             }
-            val effort = if (thinkHard) deepEffort else "low"
+            if (progress?.reserveRequest() == false) return stopQuiet(step - 1, limit)
+            val effort = if (thinkHard && progress == null) deepEffort else "low"
             thinkHard = false
             val t0 = System.currentTimeMillis()
             // Notes ride along in the system prompt, so facts survive even though old screens are dropped.
@@ -153,12 +163,14 @@ class OperatorLoop(
                 val nudge = if (done.finishReason == "length") "Your reply was cut off before you chose an action. Think briefly, then call exactly one tool."
                     else "Respond with exactly one tool call: the next action, or done/give_up if the task is finished."
                 val retry = history + listOfNotNull(done.text.takeIf { it.isNotBlank() }?.let { Msg.Assistant(it) }) + Msg.User(nudge)
-                // Trouble: retry with full reasoning.
-                done = provider.stream(LlmRequest(sys, retry, TOOLS, maxTokens = 4096, reasoningEffort = deepEffort, kind = UsageKind.Operator))
+                if (screen.isCancelled()) return cancelledResult(step - 1)
+                if (progress?.reserveRequest() == false) return stopQuiet(step - 1, limit)
+                done = provider.stream(LlmRequest(sys, retry, TOOLS, maxTokens = 4096, reasoningEffort = if (progress == null) deepEffort else "low", kind = UsageKind.Operator))
                     .filterIsInstance<LlmEvent.Completed>().first()
             }
             val call = done.toolCalls.firstOrNull() ?: run {
                 trace("step $step: stopping, still no action after retries (finish=${done.finishReason})")
+                if (progress != null) return stopQuiet(step, "I stopped because I couldn't choose a next action.")
                 return OperatorResult(
                     false,
                     done.text.ifBlank { "I lost track of the next step (the model returned no action twice)." },
@@ -440,9 +452,16 @@ class OperatorLoop(
                     }
                 }
             }
+            if (progress != null) {
+                val actionKey = listOf(call.name, s("id"), s("direction"), s("app"), s("text")).toString()
+                if (progress.stalled(before, actionKey, last)) {
+                    return stopQuiet(step, "I stopped because I kept repeating steps without making progress.")
+                }
+            }
             history += Msg.ToolResult(call.id, call.name, outcome)
             dropOldScreens(history)
         }
+        if (progress != null) return stopQuiet(maxSteps, limit)
         return OperatorResult(
             false,
             "I hit the $maxSteps-step limit before finishing.",
