@@ -21,6 +21,8 @@ val signing: Map<String, String>? = System.getenv("MORPH_KEYSTORE_FILE")?.let { 
 val morphyVersion = findProperty("morphyVersion") as String
 val morphyVersionCode = (findProperty("versionCode") as String?)?.toInt() ?: 1
 val morphyVersionName = (findProperty("versionName") as String?) ?: "$morphyVersion-dev"
+val hostSignerSha256 = (findProperty("hostSignerSha256") as String?)
+    ?: "46862024024f79e8dafd3b4b99cf5edfbe9be919af21e7530cf33efbdc9b2c15,68cb3bb628967abc6c7c083e2ade62e683e0f54661ec4247dcf61bbeddcd668d"
 
 android {
     namespace = "bhupendra.morphy"
@@ -35,6 +37,7 @@ android {
         targetSdk = 37
         versionCode = morphyVersionCode
         versionName = morphyVersionName
+        manifestPlaceholders["hostSignerSha256"] = hostSignerSha256
     }
 
     signingConfigs {

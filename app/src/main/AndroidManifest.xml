@@ -56,7 +56,7 @@
         <!-- Reviewed host SHA-256 certificates, comma-separated. Empty disables the catalog pilot. -->
         <meta-data
             android:name="bhupendra.morphy.pilot.HOST_SIGNER_SHA256"
-            android:value="" />
+            android:value="${hostSignerSha256}" />
         <!-- Optional non-system Launcher3 SHA-256 signer digests, comma-separated. -->
         <meta-data
             android:name="bhupendra.morphy.pilot.LAUNCHER_SIGNER_SHA256"
