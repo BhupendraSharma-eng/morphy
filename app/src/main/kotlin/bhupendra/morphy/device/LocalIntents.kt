@@ -187,7 +187,7 @@ class LocalIntents(private val catalog: AppCatalog, private val tools: DeviceToo
         if (catalog.exactMatches(text).isNotEmpty()) return null
         return when (val pick = selectAction(text, catalog.listedActions())) {
             ActionSelection.Miss -> null
-            is ActionSelection.Ask -> if (pick.namedAppOnly) null else actionChooser(pick)
+            is ActionSelection.Ask -> if (pick.namedAppOnly || pick.partial) null else actionChooser(pick)
             is ActionSelection.Open -> Match(tools.runAppAction, buildJsonObject { put("id", pick.action.id) })
             is ActionSelection.Refuse -> hold(pick.message)
         }

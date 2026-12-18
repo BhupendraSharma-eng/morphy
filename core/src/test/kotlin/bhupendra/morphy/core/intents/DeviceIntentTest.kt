@@ -215,6 +215,7 @@ class DeviceIntentTest {
         val tie = selectAction("scan qr", listOf(camera, action("scan", "Scan QR", "Scanner")))
         assertTrue(tie is ActionSelection.Ask)
         assertFalse((tie as ActionSelection.Ask).namedAppOnly)
+        assertFalse(tie.partial)
         val foreign = selectAction("scan qr", listOf(camera.copy(destinationVerified = false)))
         assertTrue(foreign is ActionSelection.Refuse)
         assertTrue((foreign as ActionSelection.Refuse).message.contains("another app"))
@@ -236,6 +237,7 @@ class DeviceIntentTest {
         assertEquals(listOf("mom"), matchActions("send mom photos on whatsapp", pool).map { it.id })
         val partial = selectAction("send mom photos on whatsapp", pool)
         assertTrue(partial is ActionSelection.Ask)
+        assertTrue((partial as ActionSelection.Ask).partial)
         assertFalse(partial is ActionSelection.Open)
         assertEquals(listOf("mom"), (partial as ActionSelection.Ask).actions.map { it.id })
 

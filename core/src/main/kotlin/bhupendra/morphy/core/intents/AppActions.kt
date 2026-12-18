@@ -16,7 +16,12 @@ data class ListedAction(
 sealed class ActionSelection {
     data object Miss : ActionSelection()
     data class Open(val action: ListedAction) : ActionSelection()
-    data class Ask(val message: String, val actions: List<ListedAction>, val namedAppOnly: Boolean) : ActionSelection()
+    data class Ask(
+        val message: String,
+        val actions: List<ListedAction>,
+        val namedAppOnly: Boolean,
+        val partial: Boolean = false,
+    ) : ActionSelection()
     data class Refuse(val message: String) : ActionSelection()
 }
 
@@ -54,6 +59,7 @@ fun selectAction(goal: String, actions: List<ListedAction>): ActionSelection {
             "Nothing matches all of that. I didn't open one.",
             scored.rows.map { it.action }.distinctBy { it.id }.take(8),
             namedAppOnly = false,
+            partial = true,
         )
     }
     val top = full.maxOf { it.hits }
